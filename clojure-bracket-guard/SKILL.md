@@ -1,3 +1,8 @@
+---
+name: clojure-bracket-guard
+description: "强制在编辑 Clojure 家族文件（.clj/.cljs/.cljc/.cljd/.edn）时使用 bracket-safe 流程。禁止直接使用内置 edit 工具，改用 rewrite-clj 验证的 safe-edit；写入前必须先 validate。支持文本匹配编辑、基于行列位置的结构化操作（swap/remove/insert/splice/wrap）、批量替换和模糊匹配。"
+---
+
 # Clojure Bracket Guard
 
 ## Rule
