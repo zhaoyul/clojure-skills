@@ -352,7 +352,9 @@
    - Smart double quotes → \"
    - Unicode dashes/hyphens → -
    - Special Unicode spaces → regular space
-   - Trailing whitespace per line"
+   - Trailing whitespace per line
+   - Consecutive horizontal whitespace collapsed
+   - Consecutive periods collapsed"
   [text]
   (-> text
       ;; Strip trailing whitespace per line
@@ -366,11 +368,68 @@
       ;; Unicode dashes/hyphens → -
       (str/replace #"[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]" "-")
       ;; Special spaces → regular space
-      (str/replace #"[\u00A0\u2002-\u200A\u202F\u205F\u3000]" " ")))
+      (str/replace #"[\u00A0\u2002-\u200A\u202F\u205F\u3000]" " ")
+      ;; Collapse consecutive horizontal whitespace (not newlines)
+      (str/replace #"[^\S\n]+" " ")
+      ;; Collapse consecutive periods
+      (str/replace #"\.{2,}" ".")))
 
 ;; ============================================================
 ;; Core edit engine (matches pi's edit semantics)
 ;; ============================================================
+
+(defn normalize-char
+  "Normalize a single character for fuzzy comparison."
+  [c]
+  (cond
+    ;; Smart single quotes → '
+    (#{\u2018 \u2019 \u201A \u201B} c) \'
+    ;; Smart double quotes → "
+    (#{\u201C \u201D \u201E \u201F} c) \"
+    ;; Unicode dashes/hyphens → -
+    (#{\u2010 \u2011 \u2012 \u2013 \u2014 \u2015 \u2212} c) \-
+    ;; Special spaces → regular space
+    (#{\u00A0 \u2002 \u2003 \u2004 \u2005 \u2006 \u2007 \u2008 \u2009 \u200A \u202F \u205F \u3000} c) \space
+    ;; Newline — keep
+    (or (= c \newline) (= c \return)) c
+    ;; Regular char
+    :else c))
+
+(defn map-norm-pos-to-orig
+  "Map a position in normalized content back to the corresponding position
+   in original content. Handles non-length-preserving normalizations
+   (horizontal whitespace collapsing, period collapsing).
+   Returns orig-position in original content."
+  [original normalized target-norm-pos]
+  (loop [oi 0
+         ni 0]
+    (if (or (>= ni target-norm-pos) (>= oi (count original)))
+      oi
+      (let [oc (nth original oi)
+            nc (nth normalized ni nil)]
+        (if (nil? nc)
+          oi
+          (let [norm-oc (normalize-char oc)]
+            (cond
+              ;; Char skipped in normalization (like \r that gets consumed)
+              (nil? norm-oc)
+              (recur (inc oi) ni)
+
+              ;; Both are spaces: check if this is a collapse (extra orig space)
+              (and (= norm-oc \space) (= nc \space)
+                   (< (inc oi) (count original))
+                   (= (normalize-char (nth original (inc oi))) \space))
+              (recur (inc oi) ni)
+
+              ;; Both are periods: check if this is a collapse (extra orig period)
+              (and (= norm-oc \.) (= nc \.)
+                   (< (inc oi) (count original))
+                   (= (normalize-char (nth original (inc oi))) \.))
+              (recur (inc oi) ni)
+
+              ;; Normal matching chars
+              :else
+              (recur (inc oi) (inc ni)))))))))
 
 (defn fuzzy-find
   "Find old-text in content. Tries exact match first, then fuzzy.
@@ -387,8 +446,15 @@
             fuzzy-old     (normalize-for-fuzzy old-text)
             fuzzy-idx     (.indexOf fuzzy-content fuzzy-old)]
         (if (not= fuzzy-idx -1)
-          {:found true :index fuzzy-idx :match-length (count fuzzy-old)
-           :used-fuzzy true :content-for-replacement fuzzy-content}
+          (let [fuzzy-old-len (count fuzzy-old)
+                orig-start    (map-norm-pos-to-orig content fuzzy-content fuzzy-idx)
+                orig-end      (map-norm-pos-to-orig content fuzzy-content (+ fuzzy-idx fuzzy-old-len))
+                orig-match-len (- orig-end orig-start)]
+            {:found true
+             :index orig-start
+             :match-length orig-match-len
+             :used-fuzzy true
+             :content-for-replacement content})
           {:found false})))))
 
 (defn count-occurrences
@@ -408,7 +474,7 @@
    - Each oldText must be unique (unless :replace-all is true)
    - Edits must not overlap
    - Applied in reverse order by match position (stable offsets)
-   - If any edit needs fuzzy matching, all run in fuzzy-normalized space
+   - Fuzzy matching maps positions back to original content
    Returns {:ok new-content} or {:error message}."
   [content edits & {:keys [replace-all]}]
   (when (empty? edits)
@@ -422,9 +488,9 @@
   ;; Find all matches
   (let [initial-matches (mapv #(fuzzy-find content (:old %)) edits)
         any-fuzzy       (some :used-fuzzy initial-matches)
-        base-content    (if any-fuzzy
-                          (normalize-for-fuzzy content)
-                          content)
+        ;; fuzzy-find maps positions back to original content, so
+        ;; always use original content as base for replacements
+        base-content    content
 
         ;; Re-find in base content, check uniqueness
         matched-edits
