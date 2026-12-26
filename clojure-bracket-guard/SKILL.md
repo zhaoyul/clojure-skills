@@ -17,6 +17,7 @@ When working with **any** Clojure-family file — **.clj, .cljs, .cljc, .cljd, .
 | Scenario | Recommended command | Why |
 | :--- | :--- | :--- |
 | **Multi-line edit, or code with quotes / `>` / `\` (recommended default)** | `safe-edit.clj --file <f> --edits-file - <<'SAFE_EDIT_EOF'` with `SEARCH/REPLACE` blocks | Zero shell escaping, zero EDN escaping, no separator collision |
+| **Multi-file atomic edit** | `safe-edit.clj --edits-file - <<'SAFE_EDIT_EOF'` with `=== FILE: <path>` headers (no `--file`) | Two-phase in-memory validation + atomic writes with rollback |
 | Small single-line edit | `safe-edit.clj --file <f> --old '...' --new '...'` (or `--edit`, adding `--sep '|||'` whenever code contains `>`) | Fast and concise; `--edit` rejects ambiguous separators |
 | New file or full-file rewrite | `safe-write.clj --file <f> <<'SAFE_WRITE_EOF'` (or `--content-file <scratch>`) | Validates brackets before atomic rename; prevents unvalidated writes like `rules.cljd` |
 | Bulk literal replacement | `safe-edit.clj --file <f> --replace-all ...` or `--mapping-file` | Skips uniqueness check across all matches |
@@ -59,10 +60,12 @@ bb scripts/safe-write.clj --file src/core.clj --content-file /path/to/scratch/co
 - `--content-file <path|->`: Read content from file or `-` for stdin (default: stdin)
 - `--dry-run`: Validate only, do not write
 - `--format`: Run `clojure-lsp format` after writing
+- `--lint`: Run `clj-kondo` and block only **newly introduced** errors (skips `.cljd` or when `clj-kondo` is absent)
+- `--diff`: Print unified diff after the `OK:` line (works with `--dry-run`)
 - `--no-mkdir`: Do not create missing parent directories
 - `--allow-empty`: Allow writing empty/blank content (rejected by default)
 
-Note: `safe-edit.clj` also supports `--allow-noop` to treat edits whose `:new` text is already uniquely present as skipped (exiting 0 with `unchanged` if nothing remains to apply).
+Note: `safe-edit.clj` also supports `--allow-noop` (skip edits whose `:new` text is already uniquely present, exiting 0 with `unchanged` if nothing remains), `--lint`, and `--diff`.
 
 ### Standalone validation (`validate.clj`)
 
@@ -106,6 +109,27 @@ SAFE_EDIT_EOF
 ```
 
 `--edits-file <path|->` auto-detects format: if the first non-whitespace character is `[`, it parses as an EDN vector (via `clojure.edn/read-string`); otherwise it parses as `SEARCH/REPLACE` blocks.
+
+### Multi-file atomic edits (`=== FILE: <path>`)
+
+Do not pass `--file` in multi-file mode. All files are validated (brackets + optional `--lint`) in memory before any write occurs; writes use atomic temp-file replacement with automatic rollback on failure. EDN vectors where every map includes `:file` are also supported.
+
+```bash
+bb scripts/safe-edit.clj --edits-file - <<'SAFE_EDIT_EOF'
+=== FILE: src/a.clj
+<<<<<<< SEARCH
+(def x 1)
+=======
+(def x 10)
+>>>>>>> REPLACE
+=== FILE: src/b.clj
+<<<<<<< SEARCH
+(def y 1)
+=======
+(def y 20)
+>>>>>>> REPLACE
+SAFE_EDIT_EOF
+```
 
 ### Single edit
 
@@ -217,25 +241,28 @@ bb scripts/safe-edit.clj --file src/core.cljs \
 ## What safe-edit does
 
 1. Rejects unknown arguments, unknown `--op` values, and conflicting edit sources (`--old/--new`, `--edit`, `--edits`, `--edits-file`)
-2. Parses edit specs (checks separator ambiguity in `--edit`, auto-detects EDN vs `SEARCH/REPLACE` blocks in `--edits-file`)
-3. Reads the target file (strips BOM, detects line endings)
+2. Parses edit specs (checks separator ambiguity in `--edit`, auto-detects single/multi-file EDN vs `SEARCH/REPLACE` blocks in `--edits-file`)
+3. Reads target file(s) (strips BOM, detects line endings)
 4. Finds all oldText matches against the original (fuzzy-aware; emits `NOTE: fuzzy match used ...` to stderr when fuzzy matching triggers)
 5. Checks for overlaps and duplicate matches (lists line numbers for duplicates, and prints closest-match / already-applied hints when an edit is not found)
 6. Supports `--allow-noop` to skip edits already uniquely present (exits 0 with `unchanged` without writing when all edits are no-ops)
 7. Applies replacements in reverse order (stable offsets)
 8. Restores BOM and original line endings
-9. Validates the result with rewrite-clj
-10. **If valid**: writes back
-11. **If `--format`**: runs `clojure-lsp format` on the file
-12. **If invalid**: prints error, **file NOT modified**, exits 1
+9. Validates the result with rewrite-clj; on failure, attributes culprit edit(s) and prints context lines around the error
+10. **If `--lint`**: runs `clj-kondo` on old and new content and blocks only newly introduced errors
+11. **If valid**: writes back (multi-file mode validates all files in memory first, then writes atomically with rollback on error)
+12. **If `--format`**: runs `clojure-lsp format` on the file(s)
+13. **If `--diff`**: prints unified diff after the `OK:` line (also works with `--dry-run`)
+14. **If invalid**: prints error, **file(s) NOT modified**, exits 1
 
 ## On Failure
 
 1. Report the error to the user
-2. If `safe-edit` reports `closest match starts at line N`, `read_file` those lines to verify the exact text before retrying
-3. Fix the bracket / separator / format issue
-4. Re-run `safe-edit.clj` or `safe-write.clj`
-5. Only proceed after successful edit
+2. If `safe-edit` reports `culprit: edits[i]`, inspect and fix that specific edit first
+3. If `safe-edit` reports `closest match starts at line N`, `read_file` those lines to verify the exact text before retrying
+4. Fix the bracket / separator / lint / format issue
+5. Re-run `safe-edit.clj` or `safe-write.clj`
+6. Only proceed after successful edit
 
 ## Enforcement hook (`hooks/pretooluse-guard.bb`)
 

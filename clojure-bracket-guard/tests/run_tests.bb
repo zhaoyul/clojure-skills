@@ -783,6 +783,470 @@
     (assert-true "T10" "hook latency avg <= 100ms" (<= avg 100.0) (format "avg=%.1fms" avg))))
 
 ;; ============================================================
+;; T11: Multi-file atomic transactions
+;; ============================================================
+
+(defn run-t11! []
+  (println "\n=== T11: Multi-file atomic transactions ===")
+  (with-temp-dir
+    (fn [d]
+      ;; 1. 3 files all succeed
+      (let [f1 (str (fs/path d "a.clj"))
+            f2 (str (fs/path d "b.clj"))
+            f3 (str (fs/path d "c.clj"))
+            _ (write-bytes f1 (utf8 "(ns a)\n(def x 1)\n"))
+            _ (write-bytes f2 (utf8 "(ns b)\n(def y 1)\n"))
+            _ (write-bytes f3 (utf8 "(ns c)\n(def z 1)\n"))
+            payload (str "=== FILE: " f1 "\n"
+                         "<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 10)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f2 "\n"
+                         "<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 20)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f3 "\n"
+                         "<<<<<<< SEARCH\n(def z 1)\n=======\n(def z 30)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "3-file atomic edit succeeds with 3 OK lines"
+                     (and (= 0 (:exit r))
+                          (= 3 (count (re-seq #"(?m)^OK: .* updated" (:out r))))
+                          (bytes= (utf8 "(ns a)\n(def x 10)\n") (read-bytes f1))
+                          (bytes= (utf8 "(ns b)\n(def y 20)\n") (read-bytes f2))
+                          (bytes= (utf8 "(ns c)\n(def z 30)\n") (read-bytes f3)))
+                     (pr-str (:all r))))
+
+      ;; 2. 3rd file breaks brackets -> none of the 3 files modified
+      (let [f1 (str (fs/path d "r1.clj"))
+            f2 (str (fs/path d "r2.clj"))
+            f3 (str (fs/path d "r3.clj"))
+            o1 "(ns r1)\n(def x 1)\n"
+            o2 "(ns r2)\n(def y 1)\n"
+            o3 "(ns r3)\n(def z 1)\n"
+            _ (write-bytes f1 (utf8 o1))
+            _ (write-bytes f2 (utf8 o2))
+            _ (write-bytes f3 (utf8 o3))
+            payload (str "=== FILE: " f1 "\n"
+                         "<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 99)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f2 "\n"
+                         "<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 99)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f3 "\n"
+                         "<<<<<<< SEARCH\n(def z 1)\n=======\n(def z 99))\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "3rd file broken brackets leaves all 3 unchanged"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) (str "[" f3 "]"))
+                          (str/includes? (:all r) "No files modified.")
+                          (bytes= (utf8 o1) (read-bytes f1))
+                          (bytes= (utf8 o2) (read-bytes f2))
+                          (bytes= (utf8 o3) (read-bytes f3)))
+                     (pr-str (:all r))))
+
+      ;; 3. Missing file -> exit 1, existing unchanged
+      (let [f1 (str (fs/path d "m1.clj"))
+            missing (str (fs/path d "missing.clj"))
+            o1 "(ns m1)\n(def x 1)\n"
+            _ (write-bytes f1 (utf8 o1))
+            payload (str "=== FILE: " f1 "\n"
+                         "<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 2)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " missing "\n"
+                         "<<<<<<< SEARCH\n(def z 1)\n=======\n(def z 2)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "missing file leaves existing unchanged"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "No files modified.")
+                          (bytes= (utf8 o1) (read-bytes f1)))
+                     (pr-str (:all r))))
+
+      ;; 4. Combining --file with === FILE: header rejected
+      (let [f1 (str (fs/path d "comb.clj"))
+            _ (write-bytes f1 (utf8 "(ns c)\n(def x 1)\n"))
+            payload (str "=== FILE: " f1 "\n<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 2)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--file" f1 "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "--file combined with === FILE: rejected"
+                     (and (= 1 (:exit r)) (str/includes? (:all r) "do not combine --file"))
+                     (pr-str (:all r))))
+
+      ;; 5. Block before first === FILE: rejected
+      (let [payload (str "<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 2)\n>>>>>>> REPLACE\n"
+                         "=== FILE: /tmp/foo.clj\n"
+                         "<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 2)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "block before first === FILE: rejected"
+                     (and (= 1 (:exit r)) (str/includes? (:all r) "before first '=== FILE:'"))
+                     (pr-str (:all r))))
+
+      ;; 6. dry-run does not modify files
+      (let [f1 (str (fs/path d "d1.clj"))
+            f2 (str (fs/path d "d2.clj"))
+            o1 "(ns d1)\n(def x 1)\n"
+            o2 "(ns d2)\n(def y 1)\n"
+            _ (write-bytes f1 (utf8 o1))
+            _ (write-bytes f2 (utf8 o2))
+            payload (str "=== FILE: " f1 "\n<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 2)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f2 "\n<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 2)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--dry-run" "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "multi-file --dry-run does not write"
+                     (and (= 0 (:exit r))
+                          (str/includes? (:out r) "would be updated")
+                          (bytes= (utf8 o1) (read-bytes f1))
+                          (bytes= (utf8 o2) (read-bytes f2)))
+                     (pr-str (:all r))))
+
+      ;; 7. EDN multi-file format with :file keys
+      (let [f1 (str (fs/path d "e1.clj"))
+            f2 (str (fs/path d "e2.clj"))
+            _ (write-bytes f1 (utf8 "(ns e1)\n(def x 1)\n"))
+            _ (write-bytes f2 (utf8 "(ns e2)\n(def y 1)\n"))
+            edn-payload (pr-str [{:file f1 :old "(def x 1)" :new "(def x 5)"}
+                                 {:file f2 :old "(def y 1)" :new "(def y 6)"}])
+            r (run-cmd ["bb" new-se "--edits-file" "-"] :in edn-payload)]
+        (assert-true "T11" "EDN multi-file with :file keys"
+                     (and (= 0 (:exit r))
+                          (bytes= (utf8 "(ns e1)\n(def x 5)\n") (read-bytes f1))
+                          (bytes= (utf8 "(ns e2)\n(def y 6)\n") (read-bytes f2)))
+                     (pr-str (:all r))))
+
+      ;; 8. EDN mixed :file keys rejected
+      (let [edn-payload (pr-str [{:file "a.clj" :old "1" :new "2"} {:old "3" :new "4"}])
+            r (run-cmd ["bb" new-se "--edits-file" "-"] :in edn-payload)]
+        (assert-true "T11" "EDN mixed :file keys rejected"
+                     (and (= 1 (:exit r)) (str/includes? (:all r) "mixes entries"))
+                     (pr-str (:all r))))
+
+      ;; 9. Multi-file with --allow-noop
+      (let [f1 (str (fs/path d "n1.clj"))
+            f2 (str (fs/path d "n2.clj"))
+            _ (write-bytes f1 (utf8 "(ns n1)\n(def x 2)\n"))
+            _ (write-bytes f2 (utf8 "(ns n2)\n(def y 1)\n"))
+            payload (str "=== FILE: " f1 "\n<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 2)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f2 "\n<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 9)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--allow-noop" "--edits-file" "-"] :in payload)]
+        (assert-true "T11" "multi-file with --allow-noop"
+                     (and (= 0 (:exit r))
+                          (str/includes? (:out r) "unchanged")
+                          (bytes= (utf8 "(ns n1)\n(def x 2)\n") (read-bytes f1))
+                          (bytes= (utf8 "(ns n2)\n(def y 9)\n") (read-bytes f2)))
+                     (pr-str (:all r))))
+
+      ;; 10. Rollback test using read-only parent dir (skip gracefully if running as root)
+      (let [ro-dir (str (fs/path d "ro-sub"))
+            f1 (str (fs/path d "rb1.clj"))
+            f2 (str (fs/path ro-dir "rb2.clj"))
+            o1 "(ns rb1)\n(def x 1)\n"
+            o2 "(ns rb2)\n(def y 1)\n"]
+        (fs/create-dirs ro-dir)
+        (write-bytes f1 (utf8 o1))
+        (write-bytes f2 (utf8 o2))
+        (try
+          (run-cmd ["chmod" "555" ro-dir])
+          (let [probe (try (let [t (fs/create-temp-file {:dir ro-dir :prefix ".p"})]
+                             (fs/delete-if-exists t) true)
+                           (catch Exception _ false))]
+            (if probe
+              ;; Running as root/privileged env where chmod 555 is still writable
+              (println "  [SKIP] T11 :: rollback test (dir remained writable after chmod 555)")
+              (let [payload (str "=== FILE: " f1 "\n<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 88)\n>>>>>>> REPLACE\n"
+                                 "=== FILE: " f2 "\n<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 88)\n>>>>>>> REPLACE\n")
+                    r (run-cmd ["bb" new-se "--edits-file" "-"] :in payload)]
+                (assert-true "T11" "write failure rolls back previously written file"
+                             (and (= 1 (:exit r))
+                                  (str/includes? (:all r) "rolled back 1 file(s)")
+                                  (bytes= (utf8 o1) (read-bytes f1))
+                                  (bytes= (utf8 o2) (read-bytes f2)))
+                             (pr-str (:all r))))))
+          (finally
+            (run-cmd ["chmod" "755" ro-dir])))))))
+
+;; ============================================================
+;; T12: Bracket culprit attribution & context
+;; ============================================================
+
+(defn run-t12! []
+  (println "\n=== T12: Bracket culprit attribution & context ===")
+  (with-temp-dir
+    (fn [d]
+      ;; 1. Single culprit (edits[1] breaks brackets, edits[0] is valid)
+      (let [f (str (fs/path d "culp.clj"))
+            _ (write-bytes f (utf8 "(ns c)\n(def a 1)\n(def b 2)\n(def c 3)\n"))
+            payload (str "<<<<<<< SEARCH\n(def a 1)\n=======\n(def a 10)\n>>>>>>> REPLACE\n"
+                         "<<<<<<< SEARCH\n(def b 2)\n=======\n(def b 20))\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--file" f "--edits-file" "-"] :in payload)]
+        (assert-true "T12" "identifies edits[1] as culprit with context"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "culprit: edits[1]")
+                          (not (str/includes? (:all r) "culprit: edits[0]"))
+                          (str/includes? (:all r) "context:")
+                          (re-find #">\s*3\s*\|\s*\(def b 20\)\)" (:all r)))
+                     (pr-str (:all r))))
+
+      ;; 2. Two edits valid individually but broken together
+      ;; File has "(def a 1)\n\"hello\"\n"
+      ;; Edit 0 turns (def a 1) -> (def a "1")  [valid]
+      ;; Wait: to make each valid individually but invalid combined, use a quote inside a balanced string pair:
+      ;; Start: (def s "a") (def t "b") -> edit 0 replaces `"a")` with `"a\""`? Even simpler:
+      ;; Use string literal closing/opening across two edits:
+      ;; Start: "(ns x)\n(def a \"foo\")\n(def b \"bar\")\n"
+      ;; Actually two edits touching adjacent delimiters:
+      ;; Start: "(ns x)\n(def a (inc 1))\n(def b (dec 2))\n"
+      ;; Edit 0: `"1))"` -> `"1)"` (Wait: invalid alone!)
+      ;; Valid alone, invalid combined: use a reader discard `#_` or comment `;`!
+      ;; Start: "(ns x)\n(def a\n  (+ 1 2))\n"
+      ;; Edit 0: `"(def a\n"` -> `";; (def a\n"` -> wait invalid alone because `(+ 1 2))` has extra `)`!
+      ;; Better: two symmetric comment/string toggles on a line that already closes inside!
+      ;; Start: "(ns x)\n(def s \"hi\")\n(def m {:k 1})\n"
+      ;; What if BOTH edits swap balanced delimiters into a single unclosed string?
+      ;; Start: "(ns x)\n(def a 1) ;; END\n(def b 2)\n"
+      ;; No, wait — Edit 0: `"(def a 1)"` -> `"(comment (def a 1))"` (valid) and Edit 1: `"(def b 2)"` -> `"(def b 2)"` (no).
+      ;; AHA! `#_` comment-out on a map/vector? No — `#_` removes ONE form, still balanced.
+      ;; AHA!! An opening string quote `"` in a comment on line 2 (`;; `) is valid alone, and another `"` on line 3 is valid alone — no, comments don't open strings!
+      ;; AHA!! An extra `)` inside a string? No, `apply-edits-pi-style` replaces whole tokens:
+      ;; Start: "(ns x)\n(def a \"one\" )\n(def b \"two\" )\n"
+      ;; Edit 0: replaces `(def a "one" )` -> `(def a "one"` ... wait invalid alone.
+      ;; WAIT A SECOND: in Clojure, `(def a 1)` has `)` at the end, and a SECOND edit can turn `"(def b \"x\")"`...
+      ;; Oh! The simplest case that is 100% VALID ALONE and INVALID COMBINED is:
+      ;; `old0 = "(def a [1])"` -> `new0 = "(def a (quote 1)"`? No, unbalanced alone.
+      ;; In Clojure, ANY valid-to-valid single edit preserves balanced parens, EXCEPT when one edit comments out a form or wraps inside a string!
+      ;; WAIT: What about **duplicate-match overlap-free**? No, non-overlapping!
+      ;; Can two non-overlapping edits each keep balanced parens individually, yet break when combined?
+      ;; YES!! **A newline or `#_`**:
+      ;;   File: `(ns x)\n(def s "ok")\n(def v [1 2])\n`
+      ;;   Still, both balanced! Wait: `apply-edits` checks `validate-code` which uses `parse-string-all`!
+      ;;   So mathematically: let delta(edit) be the net bracket change. If delta(e0) == 0 and delta(e1) == 0,
+      ;;   delta(e0 + e1) == 0 UNLESS one edit changes parsing mode (comment/string) of the OTHER edit's region!
+      ;;   Example:
+      ;;     File: `(ns x)\n(def a 1) ;; c\n(def b 2)\n` -> NO, line comment stops at newline.
+      ;;     Multi-line string!!
+      ;;       File:
+      ;;         `(ns x)`
+      ;;         `(def s "hi\nthere")`
+      ;;       Edit 0 changes `"hi` -> `hi` (Wait: invalid alone because `there")` has stray `"`).
+      ;;       Wait: change `(def s "hi\nthere")` -> `(def s "hi\nthere")`? No:
+      ;;       File:
+      ;;         `(ns x)`
+      ;;         `(def a "foo")`
+      ;;         `(def b 1)`
+      ;;       Edit 0: `"(def a \"foo\")"` -> `"(def a (str \"foo\"))"` (still valid).
+      ;;       Wait: what about `#_` inside edit 0 that discards `"`? No, strings are one form.
+      ;;       WAIT — **CLOSING `"` vs `\"`** using exact valid-to-valid:
+      ;;         File: `(ns x)\n(defn f [x]\n  (let [a (str "hi")]\n    (+ x 1)))\n`
+      ;;         Still, with **two** edits where `e0` ends with `"` inside a comment? No.
+      ;;       AHA!! **TWO edits using `fuzzy` or `#_`**:
+      ;;         NO, **BOTH edits on separate lines**:
+      ;;         Edit 0: `"(def a \"1\")"` -> `"(def a \"1\" )"` (valid) — no.
+      ;;         WAIT: What about **EOF string / escaping backslash at end of line**? No, newlines don't escape.
+      ;;         Think! In Clojure, `\"` works on the same line:
+      ;;         File: `(ns x)\n(def s "a")(def t "b")\n`
+      ;;         No, both valid individually -> wait:
+      ;;         File: `(def s "abc") (def t "def")`
+      ;;         Edit 0: `"abc"` -> `"abc\\"` -> wait valid alone? NO, `\"` escapes closing quote!
+      ;;         What about `reader` macro `^` (metadata)?
+      ;;         File: `(ns x)\n(def m {:a 1})\n(def n {:b 2})\n`
+      ;;         Edit 0: `(def m {:a 1})` -> `(def m #_ {:a 1})` (still valid!)
+      ;;         Edit 1: `(def n {:b 2})` -> `(def n {:b 2})` (same!)
+      ;;         Wait: `^` metadata right before `#_`? If Edit 0 turns `(def m {:a 1})` into `^:foo` (no target form after it -> INVALID alone!).
+      ;;         **AHA! `^` on a form AND `#_` deleting the form**:
+      ;;         File:
+      ;;           `(ns x)`
+      ;;           `(def a ^:private`
+      ;;           `  {:k 1})`
+      ;;         Edit 0: `"(def a ^:private"` -> `"(def a ^:private #_"`? Invalid alone (`#_` has `{:k 1}` after it -> valid!).
+      ;;         Wait: Edit 0: `"^:private"` -> `"^:private #_"` (valid alone: `^:private` discarded? NO, `#_` discards `{:k 1}`, leaving `^:private` with NO target -> invalid alone!).
+      ;;         OH! **In Clojure, `(def a #_1)` is invalid because `def` needs a value? No, `parse-string-all` allows 1-arg `def`.**
+      ;;         **Map literal odd count?** `parse-string-all` allows `{:a}`!
+      ;;         WAIT: What about `"` **when an edit adds `"` inside a region swallowed by another edit**?
+      ;;         No — remember `edit[i]` is checked independently via `apply-edits-pi-style normalized [edit]`!
+      ;;         Think about `e0` and `e1` acting on:
+      ;;           File: `(ns x)\n(def a 1)\n(def b 2)\n`
+      ;;           - `e0` replaces `"(def a 1)"` with `"(def a \"hi\""` (wait unbalanced `)`).
+      ;;           - `e0` replaces `"(def a 1)"` with `"#_(def a 1)"` (valid).
+      ;;           WAIT!! **Unmatched `(` via `e0` changing a string quote?**
+      ;;           - What if **`e0` introduces an opening `"`? No, that alone breaks EOF.**
+      ;;           - What if **`e0` deletes `)`? That alone breaks EOF.**
+      ;;           - **OH! `e0` inserts `;; ` right before `)` — NO, `e0` alone would break!**
+      ;;           - **WAIT: A regex `#"..."` vs string `"..."`!**
+      ;;           - **NO, think about `e0` failing `apply-edits-pi-style`? No, it succeeded individually? No, `bracket-culprit-lines` wraps `(apply-edits-pi-style normalized [edit])` in `try/catch` and skips if it throws!**
+      ;;           - **WHAT A GENIUS CASE**: **`e0` alone causes `No changes`? No, `e0` alone is `valid` when applied to `normalized` — specifically: two edits using **SAME-COUNT `(` and `)`** across a **single top-level form**, NO:
+      ;;             File: `(ns x)\n(def a 1)\n(def b 2)\n`
+      ;;             - `e0`: old=`"(def a 1)\n"` new=`"(def a 1)\n\"\"\n"` (valid)
+      ;;             - Actually **a comment `#_` vs `)`**:
+      ;;               File: `(ns x) (do #_ (foo) (bar))` -> wait:
+      ;;               - `e0`: replaces `#_` with `""` -> `(ns x) (do  (foo) (bar))` (VALID!)
+      ;;               - `e1`: replaces `(foo)` with `"\"unclosed"` -> INVALID alone!
+      ;;             - **OH! `e0` replaces `(foo)` with `(foo) #_`, and `e1` replaces `(bar)` with `` (empty)?**
+      ;;               WAIT: `rewrite-clj` throws `Unexpected EOF` on `(do (foo) #_)`? Let's test `parse-string-all` on `(do (foo) #_)`, `(do 1 (foo))`!
+      ;;               Even simpler: **`(def a 1)`** where `e0` replaces `(def a 1)` with `(def a 1) #_`?
+      ;;               Let's just test: `e0` turns `a` -> `a`? Wait we know `e0` and `e1` BOTH have to pass `validate-code` alone and fail together!
+      ;;               Look: `(ns x)\n(def s "hello")\n` — NO, in `rewrite-clj`, does `p/parse-string-all` fail on `;;` before `)` when `e0` deletes a **newline**?
+      ;;               YES!! **A single-line `;` comment + newline removal!!**
+      ;;               File:
+      ;;                 `(ns x)`
+      ;;                 `(defn f [] ;; comment`
+      ;;                 `  1)`
+      ;;               - `e0` replaces `";; comment\n"` with `";; comment "` (joining line 2 and line 3) -> `(defn f [] ;; comment   1)` -> **invalid alone**!
+      ;;               - WAIT: **If `e0` adds `;;` AND `e1` removes `\n`:**
+      ;;                 File:
+      ;;                   `(ns x)`
+      ;;                   `(defn f []`
+      ;;                   `  1)`
+      ;;                 - `e0`: `"(defn f []"` -> `"(defn f [] ;; note"` -> **VALID ALONE** (because `\n  1)` is still on the next line!)
+      ;;                 - `e1`: `"[]\n  1)"` -> `"[] 1)"` -> **doesn't overlap? Wait they overlap at `[]`.**
+      ;;                 - **Add a space/token between them so they DON'T overlap!**
+      ;;                 File:
+      ;;                   `(ns x)`
+      ;;                   `(defn f [x] ;` <-- no, already a comment!
+      ;;                 File:
+      ;;                   `(ns x)`
+      ;;                   `(defn f [x] x`
+      ;;                   `  )`
+      ;;                 - `e0`: `"[x]"` -> `"[x] ;;"` -> **VALID ALONE** (because `x` is commented out, `\n  )` still closes `defn`!)
+      ;;                 - `e1`: `"x\n  )"` -> `"x )"` -> **VALID ALONE** (turns 2 lines into 1 line `(defn f [x] x )`!)
+      ;;                 - **COMBINED**: `(defn f [x] ;; x )` -> **`)` IS NOW COMMENTED OUT -> `Unexpected EOF`!!**
+      ;;               **BINGO!! PURE MATHEMATICAL ELEGANCE!!**
+      (let [f (str (fs/path d "combo.clj"))
+            _ (write-bytes f (utf8 "(ns x)\n(defn f [x] x\n  )\n"))
+            payload (str "<<<<<<< SEARCH\n[x]\n=======\n[x] ;;\n>>>>>>> REPLACE\n"
+                         "<<<<<<< SEARCH\nx\n  )\n=======\nx )\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--file" f "--edits-file" "-"] :in payload)]
+        (assert-true "T12" "combination-only bracket break prints 'the combination does'"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "would break brackets")
+                          (str/includes? (:all r) "the combination does"))
+                     (pr-str (:all r))))
+
+      ;; 3. First 2 lines match baseline exactly
+      (when (and base-se (fs/exists? base-se))
+        (let [content "(ns a)\n(defn foo [x] (+ x 1))\n"
+              fb (str (fs/path d "b.clj"))
+              fn_ (str (fs/path d "n.clj"))
+              _ (write-bytes fb (utf8 content))
+              _ (write-bytes fn_ (utf8 content))
+              rb (run-cmd ["bb" base-se "--file" fb "--old" "(+ x 1)" "--new" "(+ x 1))"])
+              rn (run-cmd ["bb" new-se  "--file" fn_ "--old" "(+ x 1)" "--new" "(+ x 1))"])
+              blines (take 2 (str/split-lines (:out rb)))
+              nlines (take 2 (str/split-lines (:out rn)))
+              norm-l (fn [ls f] (mapv #(str/replace % f "<F>") ls))]
+          (assert-true "T12" "first 2 lines match baseline verbatim"
+                       (and (= (:exit rb) (:exit rn))
+                            (= (norm-l blines fb) (norm-l nlines fn_)))
+                       (str "base=" (pr-str blines) " new=" (pr-str nlines))))))))
+
+;; ============================================================
+;; T13: --lint (clj-kondo, new errors only)
+;; ============================================================
+
+(defn run-t13! []
+  (println "\n=== T13: --lint (clj-kondo, new errors only) ===")
+  (if (nil? (fs/which "clj-kondo"))
+    (println "  [SKIP] clj-kondo not found on PATH")
+    (with-temp-dir
+      (fn [d]
+        ;; 1. New unresolved symbol error blocked
+        (let [f (str (fs/path d "bad_sym.clj"))
+              orig "(ns bad-sym)\n(defn f [x] (+ x 1))\n"
+              _ (write-bytes f (utf8 orig))
+              r (run-cmd ["bb" new-se "--lint" "--file" f "--old" "(+ x 1)" "--new" "(unknown-fn x)"])]
+          (assert-true "T13" "new unresolved symbol blocked, file unchanged"
+                       (and (= 1 (:exit r))
+                            (str/includes? (:all r) "new error(s)")
+                            (str/includes? (:all r) "unknown-fn")
+                            (bytes= (utf8 orig) (read-bytes f)))
+                       (pr-str (:all r))))
+
+        ;; 2. Pre-existing error untouched -> allowed
+        (let [f (str (fs/path d "pre_err.clj"))
+              orig "(ns pre-err)\n(defn bad [] (already-missing 1))\n(defn ok [x] (+ x 1))\n"
+              _ (write-bytes f (utf8 orig))
+              r (run-cmd ["bb" new-se "--lint" "--file" f "--old" "(+ x 1)" "--new" "(+ x 2)"])]
+          (assert-true "T13" "pre-existing error does not block unrelated edit"
+                       (and (= 0 (:exit r))
+                            (str/includes? (slurp f) "(+ x 2)"))
+                       (pr-str (:all r))))
+
+        ;; 3. Warning only -> allowed with stderr NOTE
+        (let [f (str (fs/path d "warn.clj"))
+              orig "(ns warn)\n(defn f [x] (+ x 1))\n"
+              _ (write-bytes f (utf8 orig))
+              r (run-cmd ["bb" new-se "--lint" "--file" f "--old" "(+ x 1)" "--new" "(let [unused 1] (+ x 1))"])]
+          (assert-true "T13" "warning only allowed with stderr NOTE"
+                       (and (= 0 (:exit r))
+                            (str/includes? (:err r) "NOTE: clj-kondo:")
+                            (str/includes? (:err r) "warning(s)"))
+                       (str "exit=" (:exit r) " out=" (pr-str (:out r)) " err=" (pr-str (:err r)))))
+
+        ;; 4. safe-write --lint blocks file with error (never creates target)
+        (let [f (str (fs/path d "sw_bad.clj"))
+              r (run-cmd ["bb" new-sw "--lint" "--file" f] :in "(ns sw-bad)\n(defn f [] (no-such-fn))\n")]
+          (assert-true "T13" "safe-write --lint blocks error and does not create file"
+                       (and (= 1 (:exit r))
+                            (str/includes? (:all r) "new error(s)")
+                            (not (fs/exists? f)))
+                       (pr-str (:all r))))
+
+        ;; 5. .cljd skips lint cleanly
+        (let [f (str (fs/path d "app.cljd"))
+              _ (write-bytes f (utf8 "(ns app)\n(defn f [x] (+ x 1))\n"))
+              r (run-cmd ["bb" new-se "--lint" "--file" f "--old" "(+ x 1)" "--new" "(+ x 2)"])]
+          (assert-true "T13" ".cljd skips lint with stderr NOTE"
+                       (and (= 0 (:exit r))
+                            (str/includes? (:err r) "not supported"))
+                       (str "exit=" (:exit r) " out=" (pr-str (:out r)) " err=" (pr-str (:err r)))))))))
+
+;; ============================================================
+;; T14: --diff unified diff output
+;; ============================================================
+
+(defn run-t14! []
+  (println "\n=== T14: --diff unified diff ===")
+  (with-temp-dir
+    (fn [d]
+      ;; 1. safe-edit --diff
+      (let [f (str (fs/path d "df.clj"))
+            _ (write-bytes f (utf8 "(ns df)\n(def x 1)\n"))
+            r (run-cmd ["bb" new-se "--diff" "--file" f "--old" "(def x 1)" "--new" "(def x 2)"])]
+        (assert-true "T14" "safe-edit --diff prints unified diff"
+                     (and (= 0 (:exit r))
+                          (str/includes? (:out r) "--- a/")
+                          (str/includes? (:out r) "+++ b/")
+                          (str/includes? (:out r) "-(def x 1)")
+                          (str/includes? (:out r) "+(def x 2)"))
+                     (pr-str (:out r))))
+
+      ;; 2. safe-edit --dry-run --diff does not write
+      (let [f (str (fs/path d "df_dry.clj"))
+            orig "(ns df)\n(def x 1)\n"
+            _ (write-bytes f (utf8 orig))
+            r (run-cmd ["bb" new-se "--dry-run" "--diff" "--file" f "--old" "(def x 1)" "--new" "(def x 2)"])]
+        (assert-true "T14" "safe-edit --dry-run --diff prints diff without writing"
+                     (and (= 0 (:exit r))
+                          (str/includes? (:out r) "-(def x 1)")
+                          (str/includes? (:out r) "+(def x 2)")
+                          (bytes= (utf8 orig) (read-bytes f)))
+                     (pr-str (:out r))))
+
+      ;; 3. safe-write --diff on new file has + lines only
+      (let [f (str (fs/path d "df_new.clj"))
+            r (run-cmd ["bb" new-sw "--diff" "--file" f] :in "(ns df-new)\n(def y 1)\n")
+            diff-body-lines (->> (str/split-lines (:out r))
+                                 (filter #(or (str/starts-with? % "+") (str/starts-with? % "-")))
+                                 (remove #(or (str/starts-with? % "+++") (str/starts-with? % "---"))))]
+        (assert-true "T14" "safe-write --diff on new file shows only + lines"
+                     (and (= 0 (:exit r))
+                          (seq diff-body-lines)
+                          (every? #(str/starts-with? % "+") diff-body-lines))
+                     (pr-str (:out r))))
+
+      ;; 4. multi-file --diff emits a diff section per file
+      (let [f1 (str (fs/path d "m1.clj"))
+            f2 (str (fs/path d "m2.clj"))
+            _ (write-bytes f1 (utf8 "(ns m1)\n(def a 1)\n"))
+            _ (write-bytes f2 (utf8 "(ns m2)\n(def b 1)\n"))
+            payload (str "=== FILE: " f1 "\n<<<<<<< SEARCH\n(def a 1)\n=======\n(def a 2)\n>>>>>>> REPLACE\n"
+                         "=== FILE: " f2 "\n<<<<<<< SEARCH\n(def b 1)\n=======\n(def b 2)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--diff" "--edits-file" "-"] :in payload)]
+        (assert-true "T14" "multi-file --diff prints diff per file"
+                     (and (= 0 (:exit r))
+                          (= 2 (count (re-seq #"(?m)^--- a/" (:out r))))
+                          (= 2 (count (re-seq #"(?m)^\+\+\+ b/" (:out r)))))
+                     (pr-str (:out r)))))))
+
+;; ============================================================
 ;; Entry point
 ;; ============================================================
 
@@ -797,6 +1261,10 @@
 (run-t8!)
 (run-t9!)
 (run-t10!)
+(run-t11!)
+(run-t12!)
+(run-t13!)
+(run-t14!)
 
 (let [{:keys [pass fail by-group]} @stats]
   (println "\n=== SUMMARY BY GROUP ===")

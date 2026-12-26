@@ -1,0 +1,30 @@
+name: clojure-bracket-guard
+
+on:
+  push:
+    paths:
+      - "clojure-bracket-guard/**"
+      - ".github/workflows/clojure-bracket-guard.yml"
+  pull_request:
+    paths:
+      - "clojure-bracket-guard/**"
+      - ".github/workflows/clojure-bracket-guard.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Babashka and clj-kondo
+        uses: DeLaGuardo/setup-clojure@13.8.0
+        with:
+          bb: latest
+          clj-kondo: latest
+
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
+      - name: Run tests
+        run: bb clojure-bracket-guard/tests/run_tests.bb

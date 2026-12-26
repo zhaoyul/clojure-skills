@@ -40,6 +40,8 @@
 ;;   --format               Format file with clojure-lsp after editing
 ;;   --replace-all          Replace all occurrences (skips uniqueness check)
 ;;   --allow-noop           Skip edits whose :new is already present (exit 0 if unchanged)
+;;   --lint                 Run clj-kondo; block only newly introduced errors
+;;   --diff                 Print unified diff after OK line (works with --dry-run)
 ;;   --mapping-file <path>  File of "old||new" lines for bulk replacements
 ;;   --unwrap-symbol <sym>  Unwrap form by its first child symbol
 ;;   --target <row:col>     Parse file via rewrite-clj, find form at "row:col" position,
@@ -734,88 +736,273 @@
         (vec results)))))
 
 ;; ============================================================
+;; Bracket culprit attribution, clj-kondo --lint, and --diff
+;; ============================================================
+
+(defn- format-bracket-context
+  "Extract [at line L, column C] from rewrite-clj error and show lines L-2..L+2."
+  [content err-msg]
+  (when-let [[_ line-str] (re-find #"\[at line (\d+), column \d+\]" (or err-msg ""))]
+    (let [target-ln (parse-long line-str)
+          lines     (str/split (normalize-to-lf content) #"\n" -1)
+          n         (count lines)
+          start-ln  (max 1 (- target-ln 2))
+          end-ln    (min n (+ target-ln 2))
+          width     (count (str end-ln))]
+      (when (<= start-ln end-ln)
+        (str "  context:\n"
+             (->> (range start-ln (inc end-ln))
+                  (map (fn [ln]
+                         (let [marker (if (= ln target-ln) ">" " ")
+                               lnum   (format (str "%" width "d") ln)
+                               text   (nth lines (dec ln) "")]
+                           (str "    " marker " " lnum " | " text))))
+                  (str/join "\n")))))))
+
+(defn- bracket-culprit-lines
+  "Attribute a bracket validation failure back to individual edits when possible.
+   Returns vector of indented detail lines (empty when nothing extra to print)."
+  [normalized bom line-ending edits final-content err-msg]
+  (let [culprits (keep-indexed
+                  (fn [i edit]
+                    (try
+                      (let [res (apply-edits-pi-style normalized [edit])
+                            cand (str bom (restore-line-endings (:new-content res) line-ending))
+                            vr (validate-code cand)]
+                        (when-not (:valid vr)
+                          (str "  culprit: edits[" i "] breaks brackets on its own (" (:error vr) ")")))
+                      (catch Exception _
+                        nil)))
+                  edits)
+        attr-lines (if (seq culprits)
+                     (vec culprits)
+                     ["  note: no single edit breaks brackets alone; the combination does"])
+        ctx (format-bracket-context final-content err-msg)]
+    (cond-> attr-lines
+      ctx (conj ctx))))
+
+(defn- ext->kondo-lang [file-path]
+  (let [ext (some-> (fs/extension file-path) str/lower-case)]
+    (case ext
+      ("clj" "bb") "clj"
+      "cljs"       "cljs"
+      "cljc"       "cljc"
+      "edn"        "edn"
+      "cljd"       :unsupported
+      nil)))
+
+(defn- nearest-existing-dir [file-path]
+  (loop [p (fs/parent (fs/absolutize (fs/path file-path)))]
+    (cond
+      (nil? p) nil
+      (fs/directory? p) (str p)
+      :else (recur (fs/parent p)))))
+
+(defn- kondo-error-multiset [output]
+  (->> (str/split-lines (or output ""))
+       (keep (fn [line]
+               (when-let [[_ msg] (re-find #":\d+:\d+:\s*error:\s*(.+)$" line)]
+                 {:msg msg :raw line})))
+       vec))
+
+(defn- kondo-warning-count [output]
+  (->> (str/split-lines (or output ""))
+       (filter #(re-find #":\d+:\d+:\s*warning:\s*" %))
+       count))
+
+(defn- run-kondo [lang filename content cwd]
+  (let [args ["clj-kondo" "--lang" lang "--filename" filename "--lint" "-" :in content]]
+    (apply sh (if cwd (concat args [:dir cwd]) args))))
+
+(defn- lint-new-errors
+  "Run clj-kondo on old and new content, blocking ONLY newly introduced errors.
+   Returns {:ok true} or {:ok false :new-count N :lines [...] }."
+  [file-path old-content new-content]
+  (let [lang (ext->kondo-lang file-path)]
+    (cond
+      (= lang :unsupported)
+      (do (binding [*out* *err*]
+            (println (str "NOTE: --lint not supported for ." (fs/extension file-path) ", skipped")))
+          {:ok true})
+
+      (nil? lang)
+      {:ok true}
+
+      (nil? (fs/which "clj-kondo"))
+      (do (binding [*out* *err*]
+            (println "NOTE: clj-kondo not found, --lint skipped"))
+          {:ok true})
+
+      :else
+      (let [cwd      (nearest-existing-dir file-path)
+            old-out  (if (str/blank? old-content)
+                       ""
+                       (let [r (run-kondo lang file-path old-content cwd)]
+                         (str (:out r) (:err r))))
+            new-r    (run-kondo lang file-path new-content cwd)
+            new-out  (str (:out new-r) (:err new-r))
+            old-freq (frequencies (map :msg (kondo-error-multiset old-out)))
+            new-errs (kondo-error-multiset new-out)
+            added    (loop [rem old-freq errs new-errs acc []]
+                       (if (empty? errs)
+                         acc
+                         (let [{:keys [msg raw]} (first errs)
+                               c (get rem msg 0)]
+                           (if (pos? c)
+                             (recur (assoc rem msg (dec c)) (rest errs) acc)
+                             (recur rem (rest errs) (conj acc raw))))))
+            warns    (kondo-warning-count new-out)]
+        (when (and (empty? added) (pos? warns))
+          (binding [*out* *err*]
+            (println (str "NOTE: clj-kondo: " warns " warning(s)"))))
+        (if (seq added)
+          {:ok false :new-count (count added) :lines (take 10 added)}
+          {:ok true})))))
+
+(defn- print-unified-diff [label old-content new-content]
+  (if (nil? (fs/which "diff"))
+    (binding [*out* *err*]
+      (println "NOTE: diff command not found, --diff skipped"))
+    (let [tmp-old (fs/create-temp-file {:prefix ".safe-diff-old-" :suffix ".tmp"})
+          tmp-new (fs/create-temp-file {:prefix ".safe-diff-new-" :suffix ".tmp"})]
+      (try
+        (spit (str tmp-old) old-content)
+        (spit (str tmp-new) new-content)
+        (let [r (sh "diff" "-u"
+                    "--label" (str "a/" label)
+                    "--label" (str "b/" label)
+                    (str tmp-old) (str tmp-new))]
+          (when (and (not (str/blank? (:out r))) (#{0 1} (:exit r)))
+            (print (:out r))
+            (when-not (str/ends-with? (:out r) "\n")
+              (println))
+            (flush)))
+        (catch java.io.IOException _
+          (binding [*out* *err*]
+            (println "NOTE: diff command failed, --diff skipped")))
+        (finally
+          (when (fs/exists? tmp-old) (fs/delete-if-exists tmp-old))
+          (when (fs/exists? tmp-new) (fs/delete-if-exists tmp-new)))))))
+
+;; ============================================================
 ;; --edits-file parsing (EDN vector or raw SEARCH/REPLACE blocks)
+;; Supports single-file and multi-file (`=== FILE: <path>` or :file keys)
 ;; ============================================================
 
 (def ^:private search-marker  "<<<<<<< SEARCH")
 (def ^:private divider-marker "=======")
 (def ^:private replace-marker ">>>>>>> REPLACE")
+(def ^:private file-header-re #"^=== FILE:\s+(.+?)\s*$")
+
+(defn- group-edits-by-file
+  "Merge edits for repeated file paths while preserving first-seen order."
+  [entries]
+  (loop [es entries order [] groups {}]
+    (if (empty? es)
+      (mapv (fn [p] {:file p :edits (get groups p)}) order)
+      (let [{:keys [file edit]} (first es)]
+        (if (contains? groups file)
+          (recur (rest es) order (update groups file conj edit))
+          (recur (rest es) (conj order file) (assoc groups file [edit])))))))
 
 (defn parse-search-replace-blocks
   "Parse raw SEARCH/REPLACE blocks (zero shell/EDN escaping required).
-   Format:
-     <<<<<<< SEARCH
-     <exact old lines>
-     =======
-     <new lines (may be empty to delete)>
-     >>>>>>> REPLACE
-   Returns vector of {:old ... :new ...} or {:error msg}."
+   Supports optional `=== FILE: <path>` headers for multi-file atomic edits.
+   Returns {:multi? false :edits [...]}, {:multi? true :files [{:file :edits} ...]},
+   or {:error msg}."
   [raw]
   (let [text  (normalize-to-lf raw)
-        lines (str/split text #"\n" -1)]
-    ;; Drop a single trailing empty element produced by a final newline
-    (let [lines (if (and (seq lines) (= "" (peek lines)))
-                  (pop lines)
-                  lines)]
-      (loop [i      0
-             state  :outside
-             start  0
-             old-ls []
-             new-ls []
-             edits  []]
-        (if (>= i (count lines))
-          (cond
-            (= state :in-search)
-            {:error (str "Unclosed SEARCH block starting at line " start
-                         " (missing '" divider-marker "' and '" replace-marker "').")}
+        lines (str/split text #"\n" -1)
+        lines (if (and (seq lines) (= "" (peek lines)))
+                (pop lines)
+                lines)]
+    (loop [i        0
+           state    :outside
+           start    0
+           cur-file nil
+           multi?   false
+           old-ls   []
+           new-ls   []
+           entries  []]
+      (if (>= i (count lines))
+        (cond
+          (= state :in-search)
+          {:error (str "Unclosed SEARCH block starting at line " start
+                       " (missing '" divider-marker "' and '" replace-marker "').")}
 
-            (= state :in-replace)
-            {:error (str "Unclosed REPLACE block starting at line " start
-                         " (missing '" replace-marker "').")}
+          (= state :in-replace)
+          {:error (str "Unclosed REPLACE block starting at line " start
+                       " (missing '" replace-marker "').")}
 
-            (empty? edits)
-            {:error (str "No SEARCH/REPLACE blocks found. Expected '"
-                         search-marker "' ... '" divider-marker "' ... '" replace-marker "'.")}
+          (empty? entries)
+          {:error (str "No SEARCH/REPLACE blocks found. Expected '"
+                       search-marker "' ... '" divider-marker "' ... '" replace-marker "'.")}
 
-            :else
-            edits)
-          (let [line    (nth lines i)
-                trimmed (str/trimr line)
-                lineno  (inc i)]
-            (case state
-              :outside
+          multi?
+          (if (some #(nil? (:file %)) entries)
+            {:error "SEARCH block before first '=== FILE:' header."}
+            {:multi? true :files (group-edits-by-file entries)})
+
+          :else
+          {:multi? false :edits (mapv :edit entries)})
+        (let [line    (nth lines i)
+              trimmed (str/trimr line)
+              lineno  (inc i)]
+          (case state
+            :outside
+            (if-let [[_ fpath] (re-matches file-header-re trimmed)]
+              (recur (inc i) :outside 0 fpath true [] [] entries)
               (cond
                 (= trimmed search-marker)
-                (recur (inc i) :in-search lineno [] [] edits)
+                (if (and multi? (nil? cur-file))
+                  {:error (str "SEARCH block before first '=== FILE:' header at line " lineno ".")}
+                  (recur (inc i) :in-search lineno cur-file multi? [] [] entries))
 
                 (str/blank? line)
-                (recur (inc i) :outside start old-ls new-ls edits)
+                (recur (inc i) :outside start cur-file multi? old-ls new-ls entries)
 
                 :else
                 {:error (str "Unexpected text outside SEARCH/REPLACE block at line " lineno
-                             ": " (pr-str (subs line 0 (min 60 (count line)))))})
+                             ": " (pr-str (subs line 0 (min 60 (count line)))))}))
 
-              :in-search
-              (if (= trimmed divider-marker)
-                (if (empty? old-ls)
-                  {:error (str "Empty SEARCH block starting at line " start ".")}
-                  (recur (inc i) :in-replace start old-ls [] edits))
-                (recur (inc i) :in-search start (conj old-ls line) new-ls edits))
+            :in-search
+            (if (= trimmed divider-marker)
+              (if (empty? old-ls)
+                {:error (str "Empty SEARCH block starting at line " start ".")}
+                (recur (inc i) :in-replace start cur-file multi? old-ls [] entries))
+              (recur (inc i) :in-search start cur-file multi? (conj old-ls line) new-ls entries))
 
-              :in-replace
-              (if (= trimmed replace-marker)
-                (recur (inc i) :outside 0 [] []
-                       (conj edits {:old (str/join "\n" old-ls)
-                                    :new (str/join "\n" new-ls)}))
-                (recur (inc i) :in-replace start old-ls (conj new-ls line) edits)))))))))
+            :in-replace
+            (if (= trimmed replace-marker)
+              (let [edit {:old (str/join "\n" old-ls)
+                          :new (str/join "\n" new-ls)}]
+                (if (and (not multi?) (some? cur-file))
+                  {:error (str "SEARCH block before first '=== FILE:' header at line " start ".")}
+                  (recur (inc i) :outside 0 cur-file multi? [] []
+                         (conj entries {:file cur-file :edit edit}))))
+              (recur (inc i) :in-replace start cur-file multi? old-ls (conj new-ls line) entries))))))))
 
 (defn- parse-edn-edits [edn-str source-label]
   (try
     (let [parsed (edn/read-string edn-str)]
-      (if (and (vector? parsed)
-               (every? #(and (map? %) (contains? % :old) (contains? % :new)) parsed))
-        parsed
-        {:error (str source-label " must be an EDN vector of {:old :new} maps")}))
+      (if-not (and (vector? parsed)
+                   (every? #(and (map? %) (contains? % :old) (contains? % :new)) parsed))
+        {:error (str source-label " must be an EDN vector of {:old :new} maps")}
+        (let [with-file (count (filter #(contains? % :file) parsed))
+              total     (count parsed)]
+          (cond
+            (and (pos? with-file) (< with-file total))
+            {:error (str source-label " mixes entries with and without :file key; include :file on all entries or none.")}
+
+            (and (pos? total) (= with-file total))
+            {:multi? true
+             :files  (group-edits-by-file
+                      (mapv (fn [m] {:file (:file m)
+                                     :edit (select-keys m [:old :new])})
+                            parsed))}
+
+            :else
+            {:multi? false :edits parsed}))))
     (catch Exception e
       {:error (str "failed to parse " source-label " EDN: " (.getMessage e))})))
 
@@ -826,6 +1013,127 @@
     (if (str/starts-with? trimmed "[")
       (parse-edn-edits raw "--edits-file")
       (parse-search-replace-blocks raw))))
+
+;; ============================================================
+;; Multi-file atomic transaction
+;; ============================================================
+
+(defn- atomic-write-string! [file-path content]
+  (let [target (fs/absolutize (fs/path file-path))
+        parent (fs/parent target)
+        ext    (let [e (fs/extension target)]
+                 (if (str/blank? e) ".tmp" (str "." e)))
+        tmp    (fs/create-temp-file {:dir parent :prefix ".safe-edit-" :suffix ext})]
+    (try
+      (spit (str tmp) content)
+      (fs/move tmp target {:replace-existing true :atomic-move true})
+      (finally
+        (when (fs/exists? tmp)
+          (fs/delete-if-exists tmp))))))
+
+(defn- fail-multi! [file-path msg & [extra-lines]]
+  (let [lines (str/split-lines (str msg))]
+    (println (str "ERROR: [" file-path "] " (first lines)))
+    (doseq [l (rest lines)]
+      (println l))
+    (doseq [l extra-lines]
+      (println l))
+    (println "  No files modified.")
+    (System/exit 1)))
+
+(defn- run-multi-file! [files opts]
+  (when (:file opts)
+    (println "ERROR: do not combine --file with === FILE: headers")
+    (System/exit 1))
+  (when (or (:target opts) (:mapping-file opts) (:unwrap-symbol opts))
+    (println "ERROR: multi-file mode cannot be combined with --target, --mapping-file, or --unwrap-symbol")
+    (System/exit 1))
+  (when (empty? files)
+    (println "ERROR: no files specified in multi-file edits")
+    (System/exit 1))
+
+  ;; Phase 1: validate every file completely in memory
+  (let [prepared
+        (mapv (fn [{:keys [file edits]}]
+                (when-not (fs/exists? file)
+                  (fail-multi! file (str "File not found: " file)))
+                (let [orig-bytes    (fs/read-all-bytes file)
+                      raw           (slurp file)
+                      [bom content] (strip-bom raw)
+                      line-ending   (detect-line-ending content)
+                      normalized    (normalize-to-lf content)
+                      result        (try
+                                      (if (:replace-all opts)
+                                        (replace-all normalized edits)
+                                        (apply-edits-pi-style normalized edits :allow-noop (:allow-noop opts)))
+                                      (catch Exception e
+                                        (fail-multi! file (.getMessage e))))
+                      final-content (str bom (restore-line-endings (:new-content result) line-ending))]
+                  (if (:noop result)
+                    {:file file :noop true :edits edits :orig raw :final raw :orig-bytes orig-bytes}
+                    (let [vr (validate-code final-content)]
+                      (when-not (:valid vr)
+                        (let [details (when-not (:replace-all opts)
+                                        (bracket-culprit-lines normalized bom line-ending edits final-content (:error vr)))]
+                          (fail-multi! file
+                                       (str "edits would break brackets in " file "\n  " (:error vr))
+                                       details)))
+                      (when (:lint opts)
+                        (let [lr (lint-new-errors file raw final-content)]
+                          (when-not (:ok lr)
+                            (println (str "ERROR: clj-kondo reported " (:new-count lr) " new error(s) in " file))
+                            (doseq [l (:lines lr)]
+                              (println (str "  " l)))
+                            (println "  No files modified.")
+                            (System/exit 1))))
+                      {:file file :noop false :edits edits :orig raw :final final-content :orig-bytes orig-bytes}))))
+              files)
+        to-write (remove :noop prepared)]
+
+    (if (:dry-run opts)
+      (do
+        (doseq [{:keys [file noop edits orig final]} prepared]
+          (if noop
+            (println (str "OK: " file " unchanged (edits already applied)"))
+            (do
+              (println (str "OK: " file " would be updated (" (count edits) " edit(s))"))
+              (when (:diff opts)
+                (print-unified-diff file orig final)))))
+        (System/exit 0))
+
+      ;; Phase 2: atomic write with rollback on any error
+      (let [written (atom [])]
+        (try
+          (doseq [{:keys [file final orig-bytes] :as entry} to-write]
+            (atomic-write-string! file final)
+            (swap! written conj entry))
+          (catch Exception e
+            (let [n (count @written)]
+              (doseq [{:keys [file orig-bytes]} (reverse @written)]
+                (try
+                  (let [target (fs/absolutize (fs/path file))
+                        parent (fs/parent target)
+                        tmp    (fs/create-temp-file {:dir parent :prefix ".safe-edit-rb-" :suffix ".tmp"})]
+                    (fs/write-bytes tmp orig-bytes)
+                    (fs/move tmp target {:replace-existing true :atomic-move true}))
+                  (catch Exception _ nil)))
+              (println (str "ERROR: write failed for " (or (.getMessage e) "unknown error")
+                            "; rolled back " n " file(s)"))
+              (System/exit 1))))
+
+        (when (:format opts)
+          (doseq [{:keys [file]} to-write]
+            (sh "clojure-lsp" "format" "--filenames" file)))
+
+        (doseq [{:keys [file noop edits orig final]} prepared]
+          (if noop
+            (println (str "OK: " file " unchanged (edits already applied)"))
+            (do
+              (println (str "OK: " file " updated (" (count edits) " edit(s))"
+                            (when (:format opts) ", formatted")))
+              (when (:diff opts)
+                (print-unified-diff file orig final)))))
+        (System/exit 0)))))
 
 ;; ============================================================
 ;; Arg parsing
@@ -856,6 +1164,8 @@
           (= k "--wrap")          (recur (rest rst) (assoc opts :wrap (first rst)) edits unknown)
           (= k "--replace-all")   (recur rst (assoc opts :replace-all true) edits unknown)
           (= k "--allow-noop")    (recur rst (assoc opts :allow-noop true) edits unknown)
+          (= k "--lint")          (recur rst (assoc opts :lint true) edits unknown)
+          (= k "--diff")          (recur rst (assoc opts :diff true) edits unknown)
           (= k "--mapping-file")  (recur (rest rst) (assoc opts :mapping-file (first rst)) edits unknown)
           (= k "--unwrap-symbol") (recur (rest rst) (assoc opts :unwrap-symbol (first rst)) edits unknown)
           :else                   (recur rst opts edits (conj unknown k)))))))
@@ -879,12 +1189,6 @@
       (println (str "ERROR: unknown argument: " (first (:unknown opts))))
       (System/exit 1))
 
-    ;; Validate required args
-    (when-not (:file opts)
-      (println "ERROR: --file is required") (System/exit 1))
-    (when-not (fs/exists? (:file opts))
-      (println (str "ERROR: File not found: " (:file opts))) (System/exit 1))
-
     ;; Validate --op value when provided
     (when (and (some? (:op opts))
                (not (#{:swap :remove :insert :splice :wrap :replace} (:op opts))))
@@ -898,32 +1202,45 @@
           (println (str "ERROR: use only one edit source (got: " (str/join ", " sources) ")"))
           (System/exit 1))))
 
-    ;; Build edit list
-    (let [edits (cond
-                  (:edits-file opts)
-                  (let [ef (:edits-file opts)
-                        raw (if (= ef "-")
-                              (slurp *in*)
-                              (if (fs/exists? ef)
-                                (slurp ef)
-                                (do (println (str "ERROR: edits file not found: " ef))
-                                    (System/exit 1))))
-                        result (parse-edits-file-content raw)]
-                    (if (and (map? result) (:error result))
-                      (do (println (str "ERROR: " (:error result)))
+    ;; Pre-read --edits-file once so we can detect multi-file mode before requiring --file
+    (let [ef-parsed (when (:edits-file opts)
+                      (let [ef (:edits-file opts)
+                            raw (if (= ef "-")
+                                  (slurp *in*)
+                                  (if (fs/exists? ef)
+                                    (slurp ef)
+                                    (do (println (str "ERROR: edits file not found: " ef))
+                                        (System/exit 1))))
+                            result (parse-edits-file-content raw)]
+                        (when (:error result)
+                          (println (str "ERROR: " (:error result)))
                           (System/exit 1))
-                      result))
+                        result))]
 
-                  (:edits-str opts)
-                  (try
-                    (let [parsed (read-string (:edits-str opts))]
-                      (if (and (vector? parsed) (every? #(and (map? %) (contains? % :old)) parsed))
-                        parsed
-                        (do (println "ERROR: --edits must be an EDN vector of {:old :new} maps")
-                            (System/exit 1))))
-                    (catch Exception e
-                      (println (str "ERROR: failed to parse --edits EDN: " (.getMessage e)))
-                      (System/exit 1)))
+      (when (:multi? ef-parsed)
+        (run-multi-file! (:files ef-parsed) opts))
+
+      ;; Single-file mode: require --file
+      (when-not (:file opts)
+        (println "ERROR: --file is required") (System/exit 1))
+      (when-not (fs/exists? (:file opts))
+        (println (str "ERROR: File not found: " (:file opts))) (System/exit 1))
+
+      ;; Build edit list
+      (let [edits (cond
+                    ef-parsed
+                    (:edits ef-parsed)
+
+                    (:edits-str opts)
+                    (try
+                      (let [parsed (read-string (:edits-str opts))]
+                        (if (and (vector? parsed) (every? #(and (map? %) (contains? % :old)) parsed))
+                          parsed
+                          (do (println "ERROR: --edits must be an EDN vector of {:old :new} maps")
+                              (System/exit 1))))
+                      (catch Exception e
+                        (println (str "ERROR: failed to parse --edits EDN: " (.getMessage e)))
+                        (System/exit 1)))
 
                   (seq (:edit-specs opts))
                   (let [sep    (or (:sep opts) ">")
@@ -1031,26 +1348,44 @@
           ;; Validate with rewrite-clj
           (let [vr (validate-code final-content)]
             (if (:valid vr)
-              (if (:dry-run opts)
-                (do (println (str "OK: " (count edits) " edit(s) would produce valid Clojure"))
-                    (System/exit 0))
-                (do (spit file final-content)
-                    (when (:format opts)
-                      (let [fmt-result (sh "clojure-lsp" "format" "--filenames" file)]
-                        (if (zero? (:exit fmt-result))
-                          (println (str "OK: " file " updated" (when (:mapping-file opts) (str " (mapping: " (:mapping-file opts) ")")) (when (and (not (:mapping-file opts)) (seq edits)) (str " (" (count edits) " edit(s))")) ", formatted)"))
-                          (println (str "OK: " file " updated" (when (:mapping-file opts) (str " (mapping: " (:mapping-file opts) ")")) (when (and (not (:mapping-file opts)) (seq edits)) (str " (" (count edits) " edit(s))")) ", format failed: " (str/trim (:err fmt-result)) ")")))))
-                    (when-not (:format opts)
-                      (println (str "OK: " file " updated" (when (:mapping-file opts) (str " (mapping: " (:mapping-file opts) ")")) (when (and (not (:mapping-file opts)) (seq edits)) (str " (" (count edits) " edit(s))")))))
-                    (System/exit 0)))
+              (do
+                (when (:lint opts)
+                  (let [lr (lint-new-errors file raw final-content)]
+                    (when-not (:ok lr)
+                      (println (str "ERROR: clj-kondo reported " (:new-count lr) " new error(s) in " file))
+                      (doseq [l (:lines lr)]
+                        (println (str "  " l)))
+                      (println "  File NOT modified.")
+                      (System/exit 1))))
+                (if (:dry-run opts)
+                  (do (println (str "OK: " (count edits) " edit(s) would produce valid Clojure"))
+                      (when (:diff opts)
+                        (print-unified-diff file raw final-content))
+                      (System/exit 0))
+                  (do (spit file final-content)
+                      (when (:format opts)
+                        (let [fmt-result (sh "clojure-lsp" "format" "--filenames" file)]
+                          (if (zero? (:exit fmt-result))
+                            (println (str "OK: " file " updated" (when (:mapping-file opts) (str " (mapping: " (:mapping-file opts) ")")) (when (and (not (:mapping-file opts)) (seq edits)) (str " (" (count edits) " edit(s))")) ", formatted)"))
+                            (println (str "OK: " file " updated" (when (:mapping-file opts) (str " (mapping: " (:mapping-file opts) ")")) (when (and (not (:mapping-file opts)) (seq edits)) (str " (" (count edits) " edit(s))")) ", format failed: " (str/trim (:err fmt-result)) ")")))))
+                      (when-not (:format opts)
+                        (println (str "OK: " file " updated" (when (:mapping-file opts) (str " (mapping: " (:mapping-file opts) ")")) (when (and (not (:mapping-file opts)) (seq edits)) (str " (" (count edits) " edit(s))")))))
+                      (when (:diff opts)
+                        (print-unified-diff file raw final-content))
+                      (System/exit 0))))
               (do (println (str "ERROR: edits would break brackets in " file))
                   (println (str "  " (:error vr)))
+                  (when (and (not (:mapping-file opts))
+                             (not (:replace-all opts))
+                             (not (:unwrap-symbol opts)))
+                    (doseq [l (bracket-culprit-lines normalized bom line-ending edits final-content (:error vr))]
+                      (println l)))
                   (println "  File NOT modified.")
                   (System/exit 1)))))
 
         (catch Exception e
           (println (str "ERROR: " (.getMessage e)))
           (println "  File NOT modified.")
-          (System/exit 1))))))
+          (System/exit 1)))))))
 
 (apply -main *command-line-args*)

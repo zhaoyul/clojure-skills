@@ -1,5 +1,7 @@
 # clojure-skills
 
+![bracket-guard CI](https://github.com/zhaoyul/clojure-skills/actions/workflows/clojure-bracket-guard.yml/badge.svg)
+
 一个可复用的 Clojure agent skills 仓库。  
 A repository of reusable Clojure-oriented agent skills.
 
@@ -93,7 +95,8 @@ It is useful for backend, frontend, shared-contract, and mobile work, as well as
 
 - LLM 编辑或新建 `.clj/.cljs/.cljc/.cljd/.edn/.bb` 文件时防止括号不匹配
 - **`safe-write.clj` 原子写入**：通过 stdin heredoc 或 `--content-file` 读取内容，`rewrite-clj` 校验通过后才在目标目录创建临时文件并原子替换，失败时不破坏原文件也不创建新文件
-- **`--edits-file -` 零转义 `SEARCH/REPLACE` 块**：配合单引号 heredoc `<<'SAFE_EDIT_EOF'` 同时避开 shell 与 EDN 双层转义（也自动识别 EDN 向量）
+- **`--edits-file -` 零转义 `SEARCH/REPLACE` 块与多文件原子事务**：配合单引号 heredoc `<<'SAFE_EDIT_EOF'` 同时避开 shell 与 EDN 双层转义（也自动识别 EDN 向量）；使用 `=== FILE: <path>` 或 EDN `:file` 支持多文件两阶段校验与原子回滚
+- **括号错误归因、`--lint` 与 `--diff`**：括号校验失败时自动定位肇事 `edits[i]` 并展示上下文；`--lint` 仅拦截本次修改新引入的 `clj-kondo` error；`--diff` 输出 unified diff
 - **歧义分隔符检测**：`--edit` 保留默认分隔符 `>`，若同一 spec 中出现多次分隔符则直接报错并提示修复，避免误报括号错误或静默切错
 - **防呆校验**：拒绝未知 CLI 参数、未知 `--op` 及互斥冲突的编辑来源；支持 `--allow-noop` 跳过已生效修改
 - **可操作匹配提示**：找不到原文时输出最近似行号与首处差异（或已生效提示），重复匹配列出全部行号，模糊匹配在 stderr 提示
@@ -106,7 +109,8 @@ It is useful for backend, frontend, shared-contract, and mobile work, as well as
 A safe replacement for built-in edit/write tools on Clojure-family files. Validates bracket balance before writing. Features:
 
 - **Atomic `safe-write.clj`**: reads from stdin heredoc or `--content-file`, validates via `rewrite-clj`, and atomically renames into place only when valid
-- **Zero-escaping `--edits-file -` with `SEARCH/REPLACE` blocks**: avoids both shell and EDN escaping when paired with a single-quoted heredoc (`<<'SAFE_EDIT_EOF'`); auto-detects EDN vectors too
+- **Zero-escaping `--edits-file -` & multi-file atomic transactions**: avoids both shell and EDN escaping with `<<'SAFE_EDIT_EOF'`; use `=== FILE: <path>` headers (or EDN `:file` keys) for two-phase validation and atomic writes with rollback
+- **Culprit attribution, `--lint` & `--diff`**: attributes bracket failures to individual edits with line context; `--lint` blocks only newly introduced `clj-kondo` errors; `--diff` prints unified diffs
 - **Ambiguous separator detection**: `--edit` keeps `>` as default, but rejects specs containing more than one occurrence of `--sep` with a clear error before touching the file
 - **Unknown-argument, unknown-`--op` & conflicting-source rejection**, plus `--allow-noop` for already-applied edits
 - **Actionable match diagnostics**: closest-match line/diff and already-applied hints on miss, line numbers on duplicates, and stderr `NOTE` when fuzzy matching triggers
@@ -171,6 +175,10 @@ clojure-repl-eval/
 
 clj-paren-repair/
   SKILL.md
+
+.github/
+  workflows/
+    clojure-bracket-guard.yml  # CI（Babashka + clj-kondo + zsh）
 
 clojure-bracket-guard/
   SKILL.md
