@@ -9,11 +9,12 @@
 ;;   HIST_SPECS_JSON  Path to extracted historical --edit specs JSON (enables replay test)
 ;;   REAL_REPO_DIR    Path to a real Clojure repository (enables T1b diff test)
 
-(require '[babashka.fs :as fs]
-         '[babashka.process :refer [process]]
-         '[cheshire.core :as json]
-         '[clojure.java.io :as io]
-         '[clojure.string :as str])
+(ns run-tests
+  (:require [babashka.fs :as fs]
+            [babashka.process :refer [process]]
+            [cheshire.core :as json]
+            [clojure.java.io :as io]
+            [clojure.string :as str]))
 
 (def skill-dir (str (fs/parent (fs/parent (fs/absolutize *file*)))))
 (def new-se    (str (fs/path skill-dir "scripts" "safe-edit.clj")))
@@ -325,8 +326,8 @@
             _ (write-bytes f (utf8 "(ns m)\n(def a 1)\n(comment \"rm\")\n(def b 2)\n"))
             payload (str "<<<<<<< SEARCH\n(def a 1)\n=======\n(def a 10)\n>>>>>>> REPLACE\n\n"
                          "<<<<<<< SEARCH\n(comment \"rm\")\n\n=======\n>>>>>>> REPLACE\n"
-                         "<<<<<<< SEARCH\n(def b 2)\n=======\n(def b 20)\n>>>>>>> REPLACE\n")
-            r (run-cmd ["bb" new-se "--file" f "--edits-file" "-"] :in payload)]
+                         "<<<<<<< SEARCH\n(def b 2)\n=======\n(def b 20)\n>>>>>>> REPLACE\n")]
+        (run-cmd ["bb" new-se "--file" f "--edits-file" "-"] :in payload)
         ;; Note: deletion block above has extra newline; test exact delete without extra newline
         (write-bytes f (utf8 "(ns m)\n(def a 1)\n(comment \"rm\")\n(def b 2)\n"))
         (let [payload2 (str "<<<<<<< SEARCH\n(def a 1)\n=======\n(def a 10)\n>>>>>>> REPLACE\n"
@@ -535,7 +536,7 @@
                        ["bb" base-se "--dry-run" "--file" sample "--old" "(defn validate-code [code]" "--new" "(defn validate-code-2 [code]"])
           n-avg (bench "new safe-edit --dry-run"
                        ["bb" new-se "--dry-run" "--file" sample "--old" "(defn validate-code [code]" "--new" "(defn validate-code-2 [code]"])
-          sw-avg (bench "new safe-write --dry-run (stdin)"
+          _      (bench "new safe-write --dry-run (stdin)"
                         ["bb" new-sw "--dry-run" "--file" "/tmp/bench-dummy.clj"]
                         :in sample-content)
           diff (- n-avg b-avg)]

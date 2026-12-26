@@ -22,10 +22,11 @@
 ;;   --lint                 Run clj-kondo; block only newly introduced errors
 ;;   --diff                 Print unified diff after OK line (works with --dry-run)
 
-(require '[rewrite-clj.parser :as p]
-         '[clojure.string :as str]
-         '[babashka.fs :as fs]
-         '[clojure.java.shell :refer [sh]])
+(ns ^{:clj-kondo/ignore [:namespace-name-mismatch]} safe-write
+  (:require [rewrite-clj.parser :as p]
+            [clojure.string :as str]
+            [babashka.fs :as fs]
+            [clojure.java.shell :refer [sh]]))
 
 (defn validate-code [code]
   (if (str/blank? code)

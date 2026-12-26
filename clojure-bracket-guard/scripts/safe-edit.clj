@@ -47,13 +47,14 @@
 ;;   --target <row:col>     Parse file via rewrite-clj, find form at "row:col" position,
 ;;                          and replace/transform via --op (swap|remove|insert|splice|wrap).
 
-(require '[rewrite-clj.parser :as p]
-         '[rewrite-clj.zip :as z]
-         '[rewrite-clj.node :as n]
-         '[clojure.edn :as edn]
-         '[clojure.string :as str]
-         '[babashka.fs :as fs]
-         '[clojure.java.shell :refer [sh]])
+(ns ^{:clj-kondo/ignore [:namespace-name-mismatch]} safe-edit
+  (:require [rewrite-clj.parser :as p]
+            [rewrite-clj.zip :as z]
+            [rewrite-clj.node :as n]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
+            [babashka.fs :as fs]
+            [clojure.java.shell :refer [sh]]))
 
 ;; ============================================================
 ;; Validation (rewrite-clj)
@@ -137,14 +138,6 @@
 
 ;; ─── Child operations (insert/remove/swap) ───
 
-(defn- list-children
-  "Get all child nodes of target as a vector."
-  [target-zloc]
-  (loop [c (z/down target-zloc) acc []]
-    (if c
-      (recur (z/right c) (conj acc (z/node c)))
-      acc)))
-
 (defn swap-children
   "Swap two children at indices a and b within the target form.
    Preserves original whitespace/formatting by using node positions.
@@ -157,22 +150,22 @@
       (throw (ex-info (str "Target not found at " target-id) {})))
     (let [old-text (node-text target-zloc)
           a-min (min idx-a idx-b)
-          b-max (max idx-a idx-b)]
-      ;; Walk children to get their source positions
-      (let [child-data (loop [c (z/down target-zloc) idx 0 acc []]
-                         (if c
-                           (let [start-pos (z/position c)
-                                 end-pos (second (z/position-span c))
-                                 node (z/node c)]
-                             (recur (z/right c) (inc idx)
-                                    (conj acc {:node node
-                                               :start start-pos
-                                               :end end-pos
-                                               :text (n/string node)
-                                               :idx idx})))
-                           acc))
-            a-data (nth child-data a-min)
-            b-data (nth child-data b-max)]
+          b-max (max idx-a idx-b)
+          ;; Walk children to get their source positions
+          child-data (loop [c (z/down target-zloc) idx 0 acc []]
+                       (if c
+                         (let [start-pos (z/position c)
+                               end-pos (second (z/position-span c))
+                               node (z/node c)]
+                           (recur (z/right c) (inc idx)
+                                  (conj acc {:node node
+                                             :start start-pos
+                                             :end end-pos
+                                             :text (n/string node)
+                                             :idx idx})))
+                         acc))
+          a-data (nth child-data a-min)
+          b-data (nth child-data b-max)]
         (when (or (nil? a-data) (nil? b-data))
           (throw (ex-info (str "Child index out of range: " idx-a " " idx-b) {})))
         ;; Convert positions to character offsets
@@ -194,8 +187,6 @@
               rel-a-end (- a-end form-start)
               rel-b-start (- b-start form-start)
               rel-b-end (- b-end form-start)
-              a-gap-start (min rel-a-start rel-b-start)
-              b-gap-end (max rel-a-end rel-b-end)
               ;; Which child comes first in source?
               first-is-a (< rel-a-start rel-b-start)
               ;; Gaps based on source order
@@ -213,7 +204,7 @@
           {:old_text old-text
            :new_text (z/root-string replaced)
            :base-content content
-           :new-content (z/root-string replaced)})))))
+           :new-content (z/root-string replaced)}))))
 
 (defn- parse-single-form
   "Parse text expecting exactly one non-whitespace/non-comment Clojure form."
@@ -1104,7 +1095,7 @@
       ;; Phase 2: atomic write with rollback on any error
       (let [written (atom [])]
         (try
-          (doseq [{:keys [file final orig-bytes] :as entry} to-write]
+          (doseq [{:keys [file final] :as entry} to-write]
             (atomic-write-string! file final)
             (swap! written conj entry))
           (catch Exception e
@@ -1278,7 +1269,7 @@
       ;; Apply edits (pi-style: all against original, reverse order)
       ;; OR target-based (AST replacement by position)
       (try
-        (if target
+        (when target
           (let [op        (:op opts)
                 new-text  (:new opts)
                 swap-idxs (when (:swap opts) (map parse-long (str/split (:swap opts) #",")))
@@ -1295,8 +1286,8 @@
                   (replace-by-target normalized target new-text))
 
                 new-content (:new-content result)
-                final-content (str bom (restore-line-endings new-content line-ending))]
-            (let [vr (validate-code final-content)]
+                final-content (str bom (restore-line-endings new-content line-ending))
+                vr (validate-code final-content)]
               (if (:valid vr)
                 (if (:dry-run opts)
                   (do (println (str "OK: target " target " would replace " (count (:old_text result)) " chars"))
@@ -1313,7 +1304,7 @@
                 (do (println (str "ERROR: target edit would break brackets in " file))
                     (println (str "  " (:error vr)))
                     (println "  File NOT modified.")
-                    (System/exit 1))))))
+                    (System/exit 1)))))
 
           ;; ─── Text-based edit ───
           (let [result (cond

@@ -8,8 +8,9 @@
 ;;
 ;; Fail-open on any unexpected input or exception.
 
-(require '[cheshire.core :as json]
-         '[clojure.string :as str])
+(ns ^{:clj-kondo/ignore [:namespace-name-mismatch]} pretooluse-guard
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]))
 
 (def ^:private clj-ext-re #"\.(?:clj|cljs|cljc|cljd|edn|bb)$")
 

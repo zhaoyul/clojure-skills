@@ -8,9 +8,10 @@
 ;;
 ;; Exit code 0 = valid, 1 = invalid.
 
-(require '[rewrite-clj.parser :as p]
-         '[clojure.string :as str]
-         '[babashka.fs :as fs])
+(ns validate
+  (:require [rewrite-clj.parser :as p]
+            [clojure.string :as str]
+            [babashka.fs :as fs]))
 
 (defn validate-code
   "Validate that code has balanced parentheses/brackets/braces.
