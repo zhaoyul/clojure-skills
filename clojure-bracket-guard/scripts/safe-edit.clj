@@ -4,37 +4,50 @@
 ;; Feature-complete replacement for pi's built-in edit tool, plus:
 ;;   - Bracket validation via rewrite-clj
 ;;   - Dry-run mode
-;;   - Custom separator for --edit specs
+;;   - Custom separator for --edit (with ambiguity check)
+;;   - --edits-file <path|-> supporting EDN vectors and raw SEARCH/REPLACE blocks
 ;;
 ;; Single edit:
-;;   bb bb/safe-edit.clj --file src/core.clj --old 'old text' --new 'new text'
+;;   bb safe-edit.clj --file src/core.clj --old 'old text' --new 'new text'
 ;;
 ;; Multiple edits (all matched against original file, applied in reverse order):
-;;   bb bb/safe-edit.clj --file src/core.clj \
+;;   bb safe-edit.clj --file src/core.clj \
 ;;     --edit 'old1>new1' \
 ;;     --edit 'old2>new2'
 ;;
-;; Or with EDN vector:
-;;   bb bb/safe-edit.clj --file src/core.clj \
+;; Or with raw SEARCH/REPLACE blocks via stdin (zero shell/EDN escaping):
+;;   bb safe-edit.clj --file src/core.clj --edits-file - <<'SAFE_EDIT_EOF'
+;;   <<<<<<< SEARCH
+;;   (old code)
+;;   =======
+;;   (new code)
+;;   >>>>>>> REPLACE
+;;   SAFE_EDIT_EOF
+;;
+;; Or with EDN vector (via --edits or --edits-file):
+;;   bb safe-edit.clj --file src/core.clj \
 ;;     --edits '[{:old "a" :new "b"} {:old "c" :new "d"}]'
 ;;
 ;; Options:
-;;   --file <path>      Target Clojure file
-;;   --old  <string>    Exact text to find and replace (single edit, backward compat)
-;;   --new  <string>    Replacement text (single edit, backward compat)
-;;   --edit <spec>      Edit spec "old>new" (repeatable)
-;;   --edits <edn>      EDN vector of {:old :new} maps
-;;   --dry-run          Only validate, don't write
-;;   --sep <char>       Separator for --edit (default: ">")
-;;   --format           Format file with clojure-lsp after editing
-;;   --target <node-id>  Parse file via rewrite-clj, find form at "row:col" position,
-;;                       and replace entire form with --new text.
-;;                       This avoids shell-encoding issues with special characters
-;;                       in --old, at the cost of replacing the whole enclosing form.
+;;   --file <path>          Target Clojure file
+;;   --old  <string>        Exact text to find and replace (single edit, backward compat)
+;;   --new  <string>        Replacement text (single edit, backward compat)
+;;   --edit <spec>          Edit spec "old>new" (repeatable; errors if sep appears >1 time)
+;;   --edits <edn>          EDN vector of {:old :new} maps
+;;   --edits-file <path|->  Read edits from file or stdin ("-"); auto-detects EDN vs SEARCH/REPLACE blocks
+;;   --dry-run              Only validate, don't write
+;;   --sep <str>            Separator for --edit (default: ">")
+;;   --format               Format file with clojure-lsp after editing
+;;   --replace-all          Replace all occurrences (skips uniqueness check)
+;;   --mapping-file <path>  File of "old||new" lines for bulk replacements
+;;   --unwrap-symbol <sym>  Unwrap form by its first child symbol
+;;   --target <row:col>     Parse file via rewrite-clj, find form at "row:col" position,
+;;                          and replace/transform via --op (swap|remove|insert|splice|wrap).
 
 (require '[rewrite-clj.parser :as p]
          '[rewrite-clj.zip :as z]
          '[rewrite-clj.node :as n]
+         '[clojure.edn :as edn]
          '[clojure.string :as str]
          '[babashka.fs :as fs]
          '[clojure.java.shell :refer [sh]])
@@ -475,7 +488,7 @@
    - Edits must not overlap
    - Applied in reverse order by match position (stable offsets)
    - Fuzzy matching maps positions back to original content
-   Returns {:ok new-content} or {:error message}."
+   Returns {:base-content :new-content}."
   [content edits & {:keys [replace-all]}]
   (when (empty? edits)
     (throw (ex-info "No edits provided" {})))
@@ -558,59 +571,190 @@
        :new-content  result})))
 
 ;; ============================================================
-;; --edit spec parsing
+;; --edit spec parsing (strict ambiguity check)
 ;; ============================================================
 
+(defn- count-non-overlapping
+  "Count non-overlapping occurrences of sub in s."
+  [^String s ^String sub]
+  (let [sub-len (count sub)]
+    (loop [from 0 cnt 0]
+      (let [idx (.indexOf s sub from)]
+        (if (neg? idx)
+          cnt
+          (recur (+ idx sub-len) (inc cnt)))))))
+
 (defn parse-edit-specs [specs sep]
-  (let [results (mapv
-                 (fn [spec]
-                   (let [idx (.indexOf ^String spec ^String sep)]
-                     (if (neg? idx)
-                       {:error (str "Separator '" sep "' not found in edit spec: "
-                                    (subs spec 0 (min 60 (count spec))))}
-                       {:old (subs spec 0 idx)
-                        :new (subs spec (+ idx (count sep)))})))
-                 specs)]
-    (if-let [err (first (filter :error results))]
-      err
-      results)))
+  (if (empty? sep)
+    {:error "Separator (--sep) must not be empty."}
+    (let [results (map-indexed
+                   (fn [i spec]
+                     (let [cnt (count-non-overlapping spec sep)]
+                       (cond
+                         (zero? cnt)
+                         {:error (str "Separator '" sep "' not found in edit spec: "
+                                      (subs spec 0 (min 60 (count spec))))}
+
+                         (> cnt 1)
+                         {:error (str "edit spec #" i " contains " cnt
+                                      " occurrences of separator '" sep
+                                      "' — ambiguous split (common in Clojure: ->, >=, [:> ...], HTML). "
+                                      "Use --sep '|||' (a separator absent from the code) "
+                                      "or --edits-file - with SEARCH/REPLACE blocks.")}
+
+                         :else
+                         (let [idx (.indexOf ^String spec ^String sep)]
+                           {:old (subs spec 0 idx)
+                            :new (subs spec (+ idx (count sep)))}))))
+                   specs)]
+      (if-let [err (first (filter :error results))]
+        err
+        (vec results)))))
+
+;; ============================================================
+;; --edits-file parsing (EDN vector or raw SEARCH/REPLACE blocks)
+;; ============================================================
+
+(def ^:private search-marker  "<<<<<<< SEARCH")
+(def ^:private divider-marker "=======")
+(def ^:private replace-marker ">>>>>>> REPLACE")
+
+(defn parse-search-replace-blocks
+  "Parse raw SEARCH/REPLACE blocks (zero shell/EDN escaping required).
+   Format:
+     <<<<<<< SEARCH
+     <exact old lines>
+     =======
+     <new lines (may be empty to delete)>
+     >>>>>>> REPLACE
+   Returns vector of {:old ... :new ...} or {:error msg}."
+  [raw]
+  (let [text  (normalize-to-lf raw)
+        lines (str/split text #"\n" -1)]
+    ;; Drop a single trailing empty element produced by a final newline
+    (let [lines (if (and (seq lines) (= "" (peek lines)))
+                  (pop lines)
+                  lines)]
+      (loop [i      0
+             state  :outside
+             start  0
+             old-ls []
+             new-ls []
+             edits  []]
+        (if (>= i (count lines))
+          (cond
+            (= state :in-search)
+            {:error (str "Unclosed SEARCH block starting at line " start
+                         " (missing '" divider-marker "' and '" replace-marker "').")}
+
+            (= state :in-replace)
+            {:error (str "Unclosed REPLACE block starting at line " start
+                         " (missing '" replace-marker "').")}
+
+            (empty? edits)
+            {:error (str "No SEARCH/REPLACE blocks found. Expected '"
+                         search-marker "' ... '" divider-marker "' ... '" replace-marker "'.")}
+
+            :else
+            edits)
+          (let [line    (nth lines i)
+                trimmed (str/trimr line)
+                lineno  (inc i)]
+            (case state
+              :outside
+              (cond
+                (= trimmed search-marker)
+                (recur (inc i) :in-search lineno [] [] edits)
+
+                (str/blank? line)
+                (recur (inc i) :outside start old-ls new-ls edits)
+
+                :else
+                {:error (str "Unexpected text outside SEARCH/REPLACE block at line " lineno
+                             ": " (pr-str (subs line 0 (min 60 (count line)))))})
+
+              :in-search
+              (if (= trimmed divider-marker)
+                (if (empty? old-ls)
+                  {:error (str "Empty SEARCH block starting at line " start ".")}
+                  (recur (inc i) :in-replace start old-ls [] edits))
+                (recur (inc i) :in-search start (conj old-ls line) new-ls edits))
+
+              :in-replace
+              (if (= trimmed replace-marker)
+                (recur (inc i) :outside 0 [] []
+                       (conj edits {:old (str/join "\n" old-ls)
+                                    :new (str/join "\n" new-ls)}))
+                (recur (inc i) :in-replace start old-ls (conj new-ls line) edits)))))))))
+
+(defn- parse-edn-edits [edn-str source-label]
+  (try
+    (let [parsed (edn/read-string edn-str)]
+      (if (and (vector? parsed)
+               (every? #(and (map? %) (contains? % :old) (contains? % :new)) parsed))
+        parsed
+        {:error (str source-label " must be an EDN vector of {:old :new} maps")}))
+    (catch Exception e
+      {:error (str "failed to parse " source-label " EDN: " (.getMessage e))})))
+
+(defn parse-edits-file-content
+  "Auto-detect EDN vector (starts with '[') vs SEARCH/REPLACE blocks."
+  [raw]
+  (let [trimmed (str/triml raw)]
+    (if (str/starts-with? trimmed "[")
+      (parse-edn-edits raw "--edits-file")
+      (parse-search-replace-blocks raw))))
 
 ;; ============================================================
 ;; Arg parsing
 ;; ============================================================
 
 (defn parse-args [args]
-  (loop [args  args
-         opts  {}
-         edits []]
+  (loop [args    args
+         opts    {}
+         edits   []
+         unknown []]
     (if (empty? args)
-      (assoc opts :edit-specs edits)
+      (assoc opts :edit-specs edits :unknown unknown)
       (let [[k & rst] args]
         (cond
-          (= k "--file")    (recur (rest rst) (assoc opts :file (first rst)) edits)
-          (= k "--old")     (recur (rest rst) (assoc opts :old (first rst)) edits)
-          (= k "--new")     (recur (rest rst) (assoc opts :new (first rst)) edits)
-          (= k "--edit")    (recur (rest rst) opts (conj edits (first rst)))
-          (= k "--edits")   (recur (rest rst) (assoc opts :edits-str (first rst)) edits)
-          (= k "--sep")     (recur (rest rst) (assoc opts :sep (first rst)) edits)
-          (= k "--dry-run") (recur rst (assoc opts :dry-run true) edits)
-          (= k "--format")  (recur rst (assoc opts :format true) edits)
-          (= k "--target")  (recur (rest rst) (assoc opts :target (first rst)) edits)
-          (= k "--op")      (recur (rest rst) (assoc opts :op (keyword (first rst))) edits)
-          (= k "--swap")    (recur (rest rst) (assoc opts :swap (first rst)) edits)
-          (= k "--idx")     (recur (rest rst) (assoc opts :idx (first rst)) edits)
-          (= k "--wrap")    (recur (rest rst) (assoc opts :wrap (first rst)) edits)
-          (= k "--replace-all") (recur rst (assoc opts :replace-all true) edits)
-          (= k "--mapping-file") (recur (rest rst) (assoc opts :mapping-file (first rst)) edits)
-          (= k "--unwrap-symbol") (recur (rest rst) (assoc opts :unwrap-symbol (first rst)) edits)
-          :else             (recur rst opts edits))))))
+          (= k "--file")          (recur (rest rst) (assoc opts :file (first rst)) edits unknown)
+          (= k "--old")           (recur (rest rst) (assoc opts :old (first rst)) edits unknown)
+          (= k "--new")           (recur (rest rst) (assoc opts :new (first rst)) edits unknown)
+          (= k "--edit")          (recur (rest rst) opts (conj edits (first rst)) unknown)
+          (= k "--edits")         (recur (rest rst) (assoc opts :edits-str (first rst)) edits unknown)
+          (= k "--edits-file")    (recur (rest rst) (assoc opts :edits-file (first rst)) edits unknown)
+          (= k "--sep")           (recur (rest rst) (assoc opts :sep (first rst)) edits unknown)
+          (= k "--dry-run")       (recur rst (assoc opts :dry-run true) edits unknown)
+          (= k "--format")        (recur rst (assoc opts :format true) edits unknown)
+          (= k "--target")        (recur (rest rst) (assoc opts :target (first rst)) edits unknown)
+          (= k "--op")            (recur (rest rst) (assoc opts :op (keyword (first rst))) edits unknown)
+          (= k "--swap")          (recur (rest rst) (assoc opts :swap (first rst)) edits unknown)
+          (= k "--idx")           (recur (rest rst) (assoc opts :idx (first rst)) edits unknown)
+          (= k "--wrap")          (recur (rest rst) (assoc opts :wrap (first rst)) edits unknown)
+          (= k "--replace-all")   (recur rst (assoc opts :replace-all true) edits unknown)
+          (= k "--mapping-file")  (recur (rest rst) (assoc opts :mapping-file (first rst)) edits unknown)
+          (= k "--unwrap-symbol") (recur (rest rst) (assoc opts :unwrap-symbol (first rst)) edits unknown)
+          :else                   (recur rst opts edits (conj unknown k)))))))
 
 ;; ============================================================
 ;; Main
 ;; ============================================================
 
+(defn- active-edit-sources [opts]
+  (cond-> []
+    (or (some? (:old opts)) (some? (:new opts))) (conj "--old/--new")
+    (seq (:edit-specs opts))                     (conj "--edit")
+    (some? (:edits-str opts))                    (conj "--edits")
+    (some? (:edits-file opts))                   (conj "--edits-file")))
+
 (defn -main [& args]
   (let [opts (parse-args args)]
+
+    ;; Reject unknown arguments immediately
+    (when (seq (:unknown opts))
+      (println (str "ERROR: unknown argument: " (first (:unknown opts))))
+      (System/exit 1))
 
     ;; Validate required args
     (when-not (:file opts)
@@ -618,8 +762,29 @@
     (when-not (fs/exists? (:file opts))
       (println (str "ERROR: File not found: " (:file opts))) (System/exit 1))
 
+    ;; Reject conflicting edit sources (skip when using --target, which uses --new)
+    (when-not (:target opts)
+      (let [sources (active-edit-sources opts)]
+        (when (> (count sources) 1)
+          (println (str "ERROR: use only one edit source (got: " (str/join ", " sources) ")"))
+          (System/exit 1))))
+
     ;; Build edit list
     (let [edits (cond
+                  (:edits-file opts)
+                  (let [ef (:edits-file opts)
+                        raw (if (= ef "-")
+                              (slurp *in*)
+                              (if (fs/exists? ef)
+                                (slurp ef)
+                                (do (println (str "ERROR: edits file not found: " ef))
+                                    (System/exit 1))))
+                        result (parse-edits-file-content raw)]
+                    (if (and (map? result) (:error result))
+                      (do (println (str "ERROR: " (:error result)))
+                          (System/exit 1))
+                      result))
+
                   (:edits-str opts)
                   (try
                     (let [parsed (read-string (:edits-str opts))]
@@ -634,7 +799,7 @@
                   (seq (:edit-specs opts))
                   (let [sep    (or (:sep opts) ">")
                         result (parse-edit-specs (:edit-specs opts) sep)]
-                    (if (:error result)
+                    (if (and (map? result) (:error result))
                       (do (println (str "ERROR: " (:error result)))
                           (System/exit 1))
                       result))
@@ -652,7 +817,7 @@
                   []  ; handled below
 
                   :else
-                  (do (println "ERROR: provide --old/--new, --edit, --edits, or --target")
+                  (do (println "ERROR: provide --old/--new, --edit, --edits, --edits-file, or --target")
                       (System/exit 1)))
 
           target  (:target opts)

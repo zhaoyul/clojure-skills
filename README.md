@@ -41,7 +41,7 @@ After installation, the skills become available in your local skills environment
 | `clojure-struct-edit` | 结构化编辑 Clojure 代码，原子操作 + 括号验证 + diff 预览 |
 | `clojure-repl-eval` | 通过 nREPL 评估 Clojure 代码，验证编译、测试函数 |
 | `clj-paren-repair` | 修复 Clojure/ClojureDart 括号不匹配问题，自动格式化 |
-| `clojure-bracket-guard` | 编辑前验证括号平衡，支持 fuzzy matching、CRLF/BOM、clojure-lsp 格式化 |
+| `clojure-bracket-guard` | 编辑前验证括号平衡；`safe-edit`（零转义 SEARCH/REPLACE 块、歧义分隔符检测）+ `safe-write`（原子写入） |
 
 ## `clojure-fullstack-skill`
 
@@ -120,23 +120,61 @@ It is useful for backend, frontend, shared-contract, and mobile work, as well as
 
 ## `clojure-bracket-guard`
 
-编辑 Clojure 代码时，在写入前验证括号平衡的 skill。是内置 edit 工具的安全替代。适合：
+编辑/新建 Clojure 代码时，在写入前验证括号平衡的 skill，是内置 edit/write 工具的安全替代。适合：
 
-- LLM 编辑 .clj/.cljs/.cljc/.cljd/.edn 文件时防止括号不匹配
-- 支持 fuzzy matching（智能引号、Unicode 破折号、特殊空格）
-- 支持 CRLF/BOM 透明处理
-- 可选的 clojure-lsp 格式化
+- LLM 编辑或新建 `.clj/.cljs/.cljc/.cljd/.edn/.bb` 文件时防止括号不匹配
+- **`safe-write.clj` 原子写入**：通过 stdin heredoc 或 `--content-file` 读取内容，`rewrite-clj` 校验通过后才在目标目录创建临时文件并原子替换，失败时不破坏原文件也不创建新文件
+- **`--edits-file -` 零转义 `SEARCH/REPLACE` 块**：配合单引号 heredoc `<<'SAFE_EDIT_EOF'` 同时避开 shell 与 EDN 双层转义（也自动识别 EDN 向量）
+- **歧义分隔符检测**：`--edit` 保留默认分隔符 `>`，若同一 spec 中出现多次分隔符则直接报错并提示修复，避免误报括号错误或静默切错
+- **防呆校验**：拒绝未知 CLI 参数及互斥冲突的编辑来源
+- 支持 fuzzy matching（智能引号、Unicode 破折号、特殊空格）、CRLF/BOM 透明处理及可选 `clojure-lsp` 格式化
 
 核心理念：把错误消灭在写入之前，而不是写入后修复。
 
-A safe replacement for built-in edit tools when editing Clojure code. Validates bracket balance before writing. Features:
+A safe replacement for built-in edit/write tools on Clojure-family files. Validates bracket balance before writing. Features:
 
-- Fuzzy matching (smart quotes, Unicode dashes, special spaces)
-- CRLF/BOM transparent handling
-- Optional clojure-lsp formatting
+- **Atomic `safe-write.clj`**: reads from stdin heredoc or `--content-file`, validates via `rewrite-clj`, and atomically renames into place only when valid
+- **Zero-escaping `--edits-file -` with `SEARCH/REPLACE` blocks**: avoids both shell and EDN escaping when paired with a single-quoted heredoc (`<<'SAFE_EDIT_EOF'`); auto-detects EDN vectors too
+- **Ambiguous separator detection**: `--edit` keeps `>` as default, but rejects specs containing more than one occurrence of `--sep` with a clear error before touching the file
+- **Unknown-argument & conflicting-source rejection**
+- Fuzzy matching (smart quotes, Unicode dashes, special spaces), CRLF/BOM transparent handling, optional `clojure-lsp` formatting
 - All edits matched against original file (pi-style semantics)
 
 Core idea: prevent bracket errors before writing, rather than fixing them after.
+
+### 示例 / Example
+
+```sh
+# 零转义多行编辑 / Zero-escaping multi-line edit
+bb clojure-bracket-guard/scripts/safe-edit.clj --file src/core.clj --edits-file - <<'SAFE_EDIT_EOF'
+<<<<<<< SEARCH
+(defn foo [x]
+  (>= x 0))
+=======
+(defn foo [x y]
+  (and (>= x 0)
+       (re-find #"\s+" y)))
+>>>>>>> REPLACE
+SAFE_EDIT_EOF
+
+# 原子写入新文件 / Atomic validate-then-write
+bb clojure-bracket-guard/scripts/safe-write.clj --file src/new.clj <<'SAFE_WRITE_EOF'
+(ns new)
+(defn greet [x] (str "hi " x))
+SAFE_WRITE_EOF
+```
+
+### 测试 / Tests
+
+```sh
+bb clojure-bracket-guard/tests/run_tests.bb
+
+# 可选环境变量开启基线差分、历史回放与真实仓库差分测试
+BASELINE_DIR=/path/to/baseline \
+HIST_SPECS_JSON=/path/to/specs.json \
+REAL_REPO_DIR=/path/to/clj-repo \
+  bb clojure-bracket-guard/tests/run_tests.bb
+```
 
 ### 使用示例 / Example prompts
 
@@ -166,7 +204,10 @@ clojure-bracket-guard/
   SKILL.md
   scripts/
     validate.clj      # 括号验证
-    safe-edit.clj      # 安全编辑（替代内置 edit）
+    safe-edit.clj     # 安全编辑（替代内置 edit）
+    safe-write.clj    # 原子写入（替代内置 write）
+  tests/
+    run_tests.bb      # 回归与差分测试套件
 ```
 
 ## 说明 / Notes

@@ -1,16 +1,30 @@
 ---
 name: clojure-bracket-guard
-description: "强制在编辑 Clojure 家族文件（.clj/.cljs/.cljc/.cljd/.edn）时使用 bracket-safe 流程。禁止直接使用内置 edit 工具，改用 rewrite-clj 验证的 safe-edit；写入前必须先 validate。支持文本匹配编辑、基于行列位置的结构化操作（swap/remove/insert/splice/wrap）、批量替换和模糊匹配。"
+description: "强制在编辑 Clojure 家族文件（.clj/.cljs/.cljc/.cljd/.edn/.bb）时使用 bracket-safe 流程。禁止直接使用内置 edit/write 工具，改用 rewrite-clj 验证的 safe-edit 与原子写入的 safe-write。支持 --edits-file（零转义 SEARCH/REPLACE 块或 EDN）、歧义分隔符检测、基于行列位置的结构化操作（swap/remove/insert/splice/wrap）、批量替换和模糊匹配。"
 ---
 
 # Clojure Bracket Guard
 
 ## Rule
 
-When working with **any** Clojure-family file — **.clj, .cljs, .cljc, .cljd, .edn** — you MUST:
+When working with **any** Clojure-family file — **.clj, .cljs, .cljc, .cljd, .edn, .bb** — you MUST:
 
-1. **Never use the built-in `edit` tool.** Use `safe-edit` instead.
-2. **Never use `write` without validating first.** Use `validate` before writing.
+1. **Never use the built-in `edit` tool.** Use `safe-edit.clj` instead.
+2. **Never use the built-in `write` tool directly on repo files.** Use `safe-write.clj` (atomic validate-then-write) instead. If you must draft with `write_file`, write to a scratch file first and commit it via `safe-write.clj --content-file`.
+
+## Which command to use?
+
+| Scenario | Recommended command | Why |
+| :--- | :--- | :--- |
+| **Multi-line edit, or code with quotes / `>` / `\` (recommended default)** | `safe-edit.clj --file <f> --edits-file - <<'SAFE_EDIT_EOF'` with `SEARCH/REPLACE` blocks | Zero shell escaping, zero EDN escaping, no separator collision |
+| Small single-line edit | `safe-edit.clj --file <f> --old '...' --new '...'` (or `--edit`, adding `--sep '|||'` whenever code contains `>`) | Fast and concise; `--edit` rejects ambiguous separators |
+| New file or full-file rewrite | `safe-write.clj --file <f> <<'SAFE_WRITE_EOF'` (or `--content-file <scratch>`) | Validates brackets before atomic rename; prevents unvalidated writes like `rules.cljd` |
+| Bulk literal replacement | `safe-edit.clj --file <f> --replace-all ...` or `--mapping-file` | Skips uniqueness check across all matches |
+| Pure bracket check | `validate.clj --file <f>` / `--code '...'` | Read-only check |
+
+> **Heredoc rule**: ALWAYS single-quote the heredoc delimiter (`<<'SAFE_EDIT_EOF'` / `<<'SAFE_WRITE_EOF'`) so `$VAR`, backticks, quotes, and backslashes are passed verbatim, and make sure the payload does not contain a standalone line equal to the delimiter.
+
+> **Separator ambiguity rule**: `--edit` keeps `>` as its default separator for backward compatibility, but if a spec contains **more than one** occurrence of `--sep` (common in Clojure with `->`, `->>`, `>=`, `[:> Button]`, or HTML strings), `safe-edit.clj` **immediately aborts** with an explicit ambiguity error before touching the file. Use `--sep '|||'` (absent from the code) or switch to `--edits-file -` with `SEARCH/REPLACE` blocks.
 
 ## Setup
 
@@ -20,14 +34,40 @@ Optional: [clojure-lsp](https://clojure-lsp.io/) for `--format` flag.
 
 The scripts are in the `scripts/` directory of this skill. Resolve paths relative to the skill directory.
 
-## Writing — validate before `write`
+## Writing — atomic `safe-write.clj`
+
+`safe-write.clj` reads content from stdin (default) or `--content-file <path|->`, validates balanced brackets via `rewrite-clj`, and **only writes atomically** (temp file in target directory + atomic move) when valid. On failure, existing files stay untouched and missing target files are never created.
+
+```bash
+bb scripts/safe-write.clj --file src/core.clj <<'SAFE_WRITE_EOF'
+(ns core)
+
+(defn greet [name]
+  (str "Hello, " name))
+SAFE_WRITE_EOF
+```
+
+### Write from a staged scratch file
+
+```bash
+bb scripts/safe-write.clj --file src/core.clj --content-file /path/to/scratch/core.clj
+```
+
+### Options
+
+- `--file <path>`: Target Clojure file (required)
+- `--content-file <path|->`: Read content from file or `-` for stdin (default: stdin)
+- `--dry-run`: Validate only, do not write
+- `--format`: Run `clojure-lsp format` after writing
+- `--no-mkdir`: Do not create missing parent directories
+- `--allow-empty`: Allow writing empty/blank content (rejected by default)
+
+### Standalone validation (`validate.clj`)
 
 ```bash
 bb scripts/validate.clj --code '<CONTENT>'
 bb scripts/validate.clj --file <TARGET_FILE>
 ```
-
-Only call `write` after validation passes.
 
 ## Editing — use `safe-edit` instead of `edit`
 
@@ -39,7 +79,31 @@ Only call `write` after validation passes.
 - **Fuzzy matching** — smart quotes, Unicode dashes, special spaces normalized
 - **BOM + CRLF handling**
 - **Overlap & uniqueness checks**
+- **Strict separator ambiguity detection & unknown-argument rejection**
 - **Bracket validation via rewrite-clj**
+
+### Multi-line / complex edits — `--edits-file -` with SEARCH/REPLACE blocks (recommended)
+
+Raw `SEARCH/REPLACE` blocks require **zero escaping** (quotes, `\x27`, `#"\\s+"`, `->`, `>=`, `[:> ...]`, `$VAR`, backticks all pass through literally). An empty `REPLACE` section deletes the matched block.
+
+```bash
+bb scripts/safe-edit.clj --file src/core.clj --edits-file - <<'SAFE_EDIT_EOF'
+<<<<<<< SEARCH
+(defn foo [x]
+  (>= x 0))
+=======
+(defn foo [x y]
+  (and (>= x 0)
+       (re-find #"\s+" y)))
+>>>>>>> REPLACE
+<<<<<<< SEARCH
+(comment "delete me")
+=======
+>>>>>>> REPLACE
+SAFE_EDIT_EOF
+```
+
+`--edits-file <path|->` auto-detects format: if the first non-whitespace character is `[`, it parses as an EDN vector (via `clojure.edn/read-string`); otherwise it parses as `SEARCH/REPLACE` blocks.
 
 ### Single edit
 
@@ -150,21 +214,23 @@ bb scripts/safe-edit.clj --file src/core.cljs \
 
 ## What safe-edit does
 
-1. Reads the target file (strips BOM, detects line endings)
-2. Finds all oldText matches against the original (fuzzy-aware)
-3. Checks for overlaps and duplicate matches
-4. Applies replacements in reverse order (stable offsets)
-5. Restores BOM and original line endings
-6. Validates the result with rewrite-clj
-7. **If valid**: writes back
-8. **If `--format`**: runs `clojure-lsp format` on the file
-9. **If invalid**: prints error, **file NOT modified**, exits 1
+1. Rejects unknown arguments and conflicting edit sources (`--old/--new`, `--edit`, `--edits`, `--edits-file`)
+2. Parses edit specs (checks separator ambiguity in `--edit`, auto-detects EDN vs `SEARCH/REPLACE` blocks in `--edits-file`)
+3. Reads the target file (strips BOM, detects line endings)
+4. Finds all oldText matches against the original (fuzzy-aware)
+5. Checks for overlaps and duplicate matches
+6. Applies replacements in reverse order (stable offsets)
+7. Restores BOM and original line endings
+8. Validates the result with rewrite-clj
+9. **If valid**: writes back
+10. **If `--format`**: runs `clojure-lsp format` on the file
+11. **If invalid**: prints error, **file NOT modified**, exits 1
 
 ## On Failure
 
 1. Report the error to the user
-2. Fix the bracket issue
-3. Re-run safe-edit
+2. Fix the bracket / separator / format issue
+3. Re-run `safe-edit.clj` or `safe-write.clj`
 4. Only proceed after successful edit
 
 ## Common LLM Bracket Mistakes
