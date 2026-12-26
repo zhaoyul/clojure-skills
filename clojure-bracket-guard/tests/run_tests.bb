@@ -18,6 +18,7 @@
 (def skill-dir (str (fs/parent (fs/parent (fs/absolutize *file*)))))
 (def new-se    (str (fs/path skill-dir "scripts" "safe-edit.clj")))
 (def new-sw    (str (fs/path skill-dir "scripts" "safe-write.clj")))
+(def new-hook  (str (fs/path skill-dir "hooks" "pretooluse-guard.bb")))
 (def base-dir  (System/getenv "BASELINE_DIR"))
 (def base-se   (when base-dir (str (fs/path base-dir "safe-edit.clj"))))
 (def hist-json (System/getenv "HIST_SPECS_JSON"))
@@ -544,6 +545,244 @@
                    (format "delta=%+.1fms" diff)))))
 
 ;; ============================================================
+;; T7: Match failure hints & --allow-noop
+;; ============================================================
+
+(defn run-t7! []
+  (println "\n=== T7: Actionable match hints & --allow-noop ===")
+  (with-temp-dir
+    (fn [d]
+      ;; 1. Closest match hint (3rd line symbol typo)
+      (let [f (str (fs/path d "hint.clj"))
+            _ (write-bytes f (utf8 "(ns h)\n(defn foo [x]\n  (let [a (+ x 1)]\n    (* a 2)))\n"))
+            old "(defn foo [x]\n  (let [a (+ x 1)]\n    (* b 2)))"
+            r (run-cmd ["bb" new-se "--file" f "--old" old "--new" "x"])]
+        (assert-true "T7" "closest match hint on typo"
+                     (and (= 1 (:exit r))
+                          (str/starts-with? (:all r) "ERROR: Could not find the exact text in file.")
+                          (str/includes? (:all r) "closest match starts at line 2; first difference at line 4:")
+                          (str/includes? (:all r) "expected:     (* b 2)))")
+                          (str/includes? (:all r) "actual:       (* a 2)))"))
+                     (pr-str (:all r))))
+
+      ;; 2. Duplicate occurrence line numbers
+      (let [f (str (fs/path d "dup.clj"))
+            _ (write-bytes f (utf8 "(ns d)\n(def a 1)\n(def b 1)\n"))
+            r (run-cmd ["bb" new-se "--file" f "--old" "1" "--new" "2"])]
+        (assert-true "T7" "occurrences at lines hint"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "occurrences at lines: 2, 3"))
+                     (pr-str (:all r))))
+
+      ;; 3. Already applied hint (without --allow-noop)
+      (let [f (str (fs/path d "app.clj"))
+            orig "(ns a)\n(def x 2)\n"
+            _ (write-bytes f (utf8 orig))
+            r (run-cmd ["bb" new-se "--file" f "--old" "(def x 1)" "--new" "(def x 2)"])]
+        (assert-true "T7" "already applied hint without --allow-noop"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "appears to be already applied")
+                          (str/includes? (:all r) "line 2")
+                          (bytes= (utf8 orig) (read-bytes f)))
+                     (pr-str (:all r))))
+
+      ;; 4. --allow-noop when all edits already applied
+      (let [f (str (fs/path d "noop_all.clj"))
+            orig "(ns a)\n(def x 2)\n"
+            _ (write-bytes f (utf8 orig))
+            r (run-cmd ["bb" new-se "--allow-noop" "--file" f "--old" "(def x 1)" "--new" "(def x 2)"])]
+        (assert-true "T7" "--allow-noop all already applied -> exit 0 unchanged"
+                     (and (= 0 (:exit r))
+                          (str/includes? (:out r) "unchanged")
+                          (str/includes? (:err r) "NOTE: edits[0] already applied, skipped")
+                          (bytes= (utf8 orig) (read-bytes f)))
+                     (str "exit=" (:exit r) " out=" (pr-str (:out r)) " err=" (pr-str (:err r)))))
+
+      ;; 5. --allow-noop with partial already applied + new edit
+      (let [f (str (fs/path d "noop_part.clj"))
+            _ (write-bytes f (utf8 "(ns a)\n(def x 2)\n(def y 1)\n"))
+            payload (str "<<<<<<< SEARCH\n(def x 1)\n=======\n(def x 2)\n>>>>>>> REPLACE\n"
+                         "<<<<<<< SEARCH\n(def y 1)\n=======\n(def y 9)\n>>>>>>> REPLACE\n")
+            r (run-cmd ["bb" new-se "--allow-noop" "--file" f "--edits-file" "-"] :in payload)]
+        (assert-true "T7" "--allow-noop partial applies remaining edit"
+                     (and (= 0 (:exit r))
+                          (str/includes? (:err r) "NOTE: edits[0] already applied, skipped")
+                          (bytes= (utf8 "(ns a)\n(def x 2)\n(def y 9)\n") (read-bytes f)))
+                     (str "exit=" (:exit r) " out=" (pr-str (:out r)) " err=" (pr-str (:err r)))))
+
+      ;; 6. Identical content without --allow-noop still exits 1
+      (let [f (str (fs/path d "ident.clj"))
+            orig "(ns a)\n(def x 1)\n"
+            _ (write-bytes f (utf8 orig))
+            r (run-cmd ["bb" new-se "--file" f "--old" "(def x 1)" "--new" "(def x 1)"])]
+        (assert-true "T7" "identical content without --allow-noop exits 1"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "identical content"))
+                     (pr-str (:all r)))))))
+
+;; ============================================================
+;; T8: --op bracket preservation, validation & diff
+;; ============================================================
+
+(defn run-t8! []
+  (println "\n=== T8: --op delimiter preservation & validation ===")
+  (with-temp-dir
+    (fn [d]
+      ;; 1. remove on vector preserves []
+      (let [f (str (fs/path d "vec.clj"))
+            _ (write-bytes f (utf8 "(def v [1 2 3])\n"))
+            r (run-cmd ["bb" new-se "--file" f "--target" "1:8" "--op" "remove" "--idx" "1"])]
+        (assert-true "T8" "remove on vector preserves []"
+                     (and (= 0 (:exit r)) (bytes= (utf8 "(def v [1 3])\n") (read-bytes f)))
+                     (str "out=" (pr-str (:all r)) " got=" (pr-str (slurp f)))))
+
+      ;; 2. insert on map preserves {}
+      (let [f (str (fs/path d "map.clj"))
+            _ (write-bytes f (utf8 "(def m {:a 1})\n"))
+            r (run-cmd ["bb" new-se "--file" f "--target" "1:8" "--op" "insert" "--idx" "2" "--new" ":b"])]
+        (assert-true "T8" "insert on map preserves {}"
+                     (and (= 0 (:exit r))
+                          (str/starts-with? (slurp f) "(def m {")
+                          (str/includes? (slurp f) ":b")
+                          (str/ends-with? (slurp f) "})\n"))
+                     (str "out=" (pr-str (:all r)) " got=" (pr-str (slurp f)))))
+
+      ;; 3. remove on commented list preserves comment
+      (let [f (str (fs/path d "cmt.clj"))
+            _ (write-bytes f (utf8 "(list\n  ;; keep comment\n  1\n  2)\n"))
+            r (run-cmd ["bb" new-se "--file" f "--target" "1:1" "--op" "remove" "--idx" "1"])]
+        (assert-true "T8" "remove on commented list preserves comment"
+                     (and (= 0 (:exit r))
+                          (str/includes? (slurp f) ";; keep comment")
+                          (str/includes? (slurp f) "2)"))
+                     (str "out=" (pr-str (:all r)) " got=" (pr-str (slurp f)))))
+
+      ;; 4. insert with 2 forms rejected
+      (let [f (str (fs/path d "two.clj"))
+            orig "(def v [1 2])\n"
+            _ (write-bytes f (utf8 orig))
+            r (run-cmd ["bb" new-se "--file" f "--target" "1:8" "--op" "insert" "--idx" "1" "--new" "3 4"])]
+        (assert-true "T8" "insert with 2 forms rejected"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "exactly one form")
+                          (bytes= (utf8 orig) (read-bytes f)))
+                     (pr-str (:all r))))
+
+      ;; 5. wrap works
+      (let [f (str (fs/path d "wrap.clj"))
+            _ (write-bytes f (utf8 "(def x 1)\n"))
+            r (run-cmd ["bb" new-se "--file" f "--target" "1:8" "--op" "wrap" "--new" "(inc %FORM%)"])]
+        (assert-true "T8" "wrap works"
+                     (and (= 0 (:exit r)) (bytes= (utf8 "(def x (inc 1))\n") (read-bytes f)))
+                     (str "out=" (pr-str (:all r)) " got=" (pr-str (slurp f)))))
+
+      ;; 6. invalid --op rejected
+      (let [f (str (fs/path d "badop.clj"))
+            orig "(def x 1)\n"
+            _ (write-bytes f (utf8 orig))
+            r (run-cmd ["bb" new-se "--file" f "--target" "1:1" "--op" "foo" "--new" "2"])]
+        (assert-true "T8" "invalid --op rejected"
+                     (and (= 1 (:exit r))
+                          (str/includes? (:all r) "unknown --op: foo")
+                          (bytes= (utf8 orig) (read-bytes f)))
+                     (pr-str (:all r))))
+
+      ;; 7. swap & splice diff vs baseline
+      (when (and base-se (fs/exists? base-se))
+        (doseq [[label content args]
+                [["swap diff vs baseline"
+                  "(ns a)\n(defn foo [x] \"doc\" (+ x 1))\n"
+                  ["--target" "2:1" "--op" "swap" "--swap" "2,3"]]
+                 ["splice diff vs baseline"
+                  "(ns a)\n(def x (clj->js {:a 1}))\n"
+                  ["--target" "2:17" "--op" "splice"]]]]
+          (let [fb (str (fs/path d (str "b-" (hash label) ".clj")))
+                fn_ (str (fs/path d (str "n-" (hash label) ".clj")))]
+            (write-bytes fb (utf8 content))
+            (write-bytes fn_ (utf8 content))
+            (let [rb (run-cmd (into ["bb" base-se "--file" fb] args))
+                  rn (run-cmd (into ["bb" new-se  "--file" fn_] args))]
+              (assert-true "T8" label
+                           (and (= (:exit rb) (:exit rn))
+                                (bytes= (read-bytes fb) (read-bytes fn_)))
+                           (str "base=" (:exit rb) " new=" (:exit rn) " b=" (pr-str (:all rb)) " n=" (pr-str (:all rn)))))))))))
+
+;; ============================================================
+;; T9: Fuzzy match note on stderr (stdout unchanged vs baseline)
+;; ============================================================
+
+(defn run-t9! []
+  (println "\n=== T9: Fuzzy match stderr note ===")
+  (with-temp-dir
+    (fn [d]
+      (let [content "(ns a)\n(def msg \u201Chello\u201D)\n"
+            fn_ (str (fs/path d "new.clj"))
+            _   (write-bytes fn_ (utf8 content))
+            rn  (run-cmd ["bb" new-se "--file" fn_ "--old" "(def msg \"hello\")" "--new" "(def msg \"world\")"])
+            stdout-ok? (if (and base-se (fs/exists? base-se))
+                         (let [fb (str (fs/path d "base.clj"))
+                               _  (write-bytes fb (utf8 content))
+                               rb (run-cmd ["bb" base-se "--file" fb "--old" "(def msg \"hello\")" "--new" "(def msg \"world\")"])]
+                           (= (str/replace (:out rb) fb "<F>")
+                              (str/replace (:out rn) fn_ "<F>")))
+                         true)]
+        (assert-true "T9" "fuzzy match prints NOTE to stderr and keeps stdout identical"
+                     (and (= 0 (:exit rn))
+                          (str/includes? (:err rn) "NOTE: fuzzy match used for edits[0] at line 2")
+                          (not (str/includes? (:out rn) "NOTE:"))
+                          stdout-ok?)
+                     (str "out=" (pr-str (:out rn)) " err=" (pr-str (:err rn))))))))
+
+;; ============================================================
+;; T10: PreToolUse hook unit tests + latency
+;; ============================================================
+
+(defn run-t10! []
+  (println "\n=== T10: pretooluse-guard.bb hook unit tests ===")
+  (let [cases
+        [["AG write_file repo .clj -> deny w/ safe-write.clj"
+          {:toolCall {:name "write_file" :args {:Path "/repo/src/core.clj"}}}
+          (fn [r] (and (= 0 (:exit r))
+                       (let [j (json/parse-string (:out r) true)]
+                         (and (= "deny" (:decision j))
+                              (str/includes? (str (:reason j)) "safe-write.clj")))))]
+         ["AG edit_file repo .cljs -> deny w/ safe-edit.clj"
+          {:toolCall {:name "edit_file" :args {:Path "/repo/src/app.cljs"}}}
+          (fn [r] (and (= 0 (:exit r))
+                       (let [j (json/parse-string (:out r) true)]
+                         (and (= "deny" (:decision j))
+                              (str/includes? (str (:reason j)) "safe-edit.clj")))))]
+         ["AG write_file .md -> {}"
+          {:toolCall {:name "write_file" :args {:Path "/repo/README.md"}}}
+          (fn [r] (and (= 0 (:exit r)) (= "{}" (str/trim (:out r)))))]
+         ["AG write_file /x/scratch/a.clj -> {}"
+          {:toolCall {:name "write_file" :args {:Path "/x/scratch/a.clj"}}}
+          (fn [r] (and (= 0 (:exit r)) (= "{}" (str/trim (:out r)))))]
+         ["AG write_file /tmp/a.edn -> {}"
+          {:toolCall {:name "write_file" :args {:Path "/tmp/a.edn"}}}
+          (fn [r] (and (= 0 (:exit r)) (= "{}" (str/trim (:out r)))))]
+         ["Claude Edit /repo/a.clj -> deny"
+          {:tool_name "Edit" :tool_input {:file_path "/repo/a.clj"}}
+          (fn [r] (and (= 0 (:exit r))
+                       (let [j (json/parse-string (:out r) true)]
+                         (= "deny" (get-in j [:hookSpecificOutput :permissionDecision])))))]
+         ["Claude Write /repo/README.md -> empty stdout"
+          {:tool_name "Write" :tool_input {:file_path "/repo/README.md"}}
+          (fn [r] (and (= 0 (:exit r)) (empty? (str/trim (:out r)))))]
+         ["malformed JSON -> fail open exit 0"
+          "{not json"
+          (fn [r] (and (= 0 (:exit r)) (= "{}" (str/trim (:out r)))))]]]
+    (doseq [[label payload check-fn] cases]
+      (let [in-str (if (string? payload) payload (json/generate-string payload))
+            r (run-cmd ["bb" new-hook] :in in-str)]
+        (assert-true "T10" label (check-fn r) (str "exit=" (:exit r) " out=" (pr-str (:out r)) " err=" (pr-str (:err r)))))))
+
+  ;; Latency: 10 runs, avg <= 100ms
+  (let [payload (json/generate-string {:toolCall {:name "write_file" :args {:Path "/repo/src/core.clj"}}})
+        avg (bench "pretooluse-guard.bb (10 runs)" ["bb" new-hook] :in payload :n 10)]
+    (assert-true "T10" "hook latency avg <= 100ms" (<= avg 100.0) (format "avg=%.1fms" avg))))
+
+;; ============================================================
 ;; Entry point
 ;; ============================================================
 
@@ -554,6 +793,10 @@
 (run-t4!)
 (run-t5!)
 (run-t6!)
+(run-t7!)
+(run-t8!)
+(run-t9!)
+(run-t10!)
 
 (let [{:keys [pass fail by-group]} @stats]
   (println "\n=== SUMMARY BY GROUP ===")

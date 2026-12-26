@@ -62,6 +62,8 @@ bb scripts/safe-write.clj --file src/core.clj --content-file /path/to/scratch/co
 - `--no-mkdir`: Do not create missing parent directories
 - `--allow-empty`: Allow writing empty/blank content (rejected by default)
 
+Note: `safe-edit.clj` also supports `--allow-noop` to treat edits whose `:new` text is already uniquely present as skipped (exiting 0 with `unchanged` if nothing remains to apply).
+
 ### Standalone validation (`validate.clj`)
 
 ```bash
@@ -144,7 +146,7 @@ bb scripts/safe-edit.clj --dry-run --file src/core.clj --old 'old' --new 'new'
 ## Target-based editing (bypasses text matching)
 
 Use `--target <row:col>` to locate a form by its source position, then
-use `--op swap|remove|insert|splice|wrap` for structural operations.
+use `--op swap|remove|insert|splice|wrap|replace` for structural operations (unknown `--op` values are rejected). `remove` and `insert` use `rewrite-clj` zipper operations, so delimiter types (`[]`, `{}`, `#{}`), surrounding whitespace, and comments are preserved; `insert` and `wrap` require `--new` to contain exactly one form.
 
 ### Swap children (e.g. move docstring before args)
 
@@ -214,24 +216,64 @@ bb scripts/safe-edit.clj --file src/core.cljs \
 
 ## What safe-edit does
 
-1. Rejects unknown arguments and conflicting edit sources (`--old/--new`, `--edit`, `--edits`, `--edits-file`)
+1. Rejects unknown arguments, unknown `--op` values, and conflicting edit sources (`--old/--new`, `--edit`, `--edits`, `--edits-file`)
 2. Parses edit specs (checks separator ambiguity in `--edit`, auto-detects EDN vs `SEARCH/REPLACE` blocks in `--edits-file`)
 3. Reads the target file (strips BOM, detects line endings)
-4. Finds all oldText matches against the original (fuzzy-aware)
-5. Checks for overlaps and duplicate matches
-6. Applies replacements in reverse order (stable offsets)
-7. Restores BOM and original line endings
-8. Validates the result with rewrite-clj
-9. **If valid**: writes back
-10. **If `--format`**: runs `clojure-lsp format` on the file
-11. **If invalid**: prints error, **file NOT modified**, exits 1
+4. Finds all oldText matches against the original (fuzzy-aware; emits `NOTE: fuzzy match used ...` to stderr when fuzzy matching triggers)
+5. Checks for overlaps and duplicate matches (lists line numbers for duplicates, and prints closest-match / already-applied hints when an edit is not found)
+6. Supports `--allow-noop` to skip edits already uniquely present (exits 0 with `unchanged` without writing when all edits are no-ops)
+7. Applies replacements in reverse order (stable offsets)
+8. Restores BOM and original line endings
+9. Validates the result with rewrite-clj
+10. **If valid**: writes back
+11. **If `--format`**: runs `clojure-lsp format` on the file
+12. **If invalid**: prints error, **file NOT modified**, exits 1
 
 ## On Failure
 
 1. Report the error to the user
-2. Fix the bracket / separator / format issue
-3. Re-run `safe-edit.clj` or `safe-write.clj`
-4. Only proceed after successful edit
+2. If `safe-edit` reports `closest match starts at line N`, `read_file` those lines to verify the exact text before retrying
+3. Fix the bracket / separator / format issue
+4. Re-run `safe-edit.clj` or `safe-write.clj`
+5. Only proceed after successful edit
+
+## Enforcement hook (`hooks/pretooluse-guard.bb`)
+
+`hooks/pretooluse-guard.bb` enforces the bracket-safe workflow at the tool layer (`PreToolUse`) for both **Antigravity** and **Claude Code**. It denies direct `write_file`/`edit_file` (or `Edit`/`MultiEdit`/`Write`) calls targeting `.clj/.cljs/.cljc/.cljd/.edn/.bb` files outside staging paths (`/scratch/`, `/tmp/`, `/private/tmp/`, `/var/folders/`), and fails open on unexpected input.
+
+### Antigravity (`~/.gemini/config/hooks.json`)
+
+```json
+{
+  "clojure-bracket-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file",
+        "hooks": [{"type": "command", "command": "bb ~/.agents/skills/clojure-bracket-guard/hooks/pretooluse-guard.bb", "timeout": 10}]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [{"type": "command", "command": "bb ~/.agents/skills/clojure-bracket-guard/hooks/pretooluse-guard.bb", "timeout": 10}]
+      }
+    ]
+  }
+}
+```
+
+### Claude Code (`~/.claude/settings.json`)
+
+Add under `hooks.PreToolUse`:
+
+```json
+{
+  "matcher": "Edit|MultiEdit|Write",
+  "hooks": [{"type": "command", "command": "bb ~/.agents/skills/clojure-bracket-guard/hooks/pretooluse-guard.bb", "timeout": 10}]
+}
+```
+
+### Disable the hook
+
+Set `"enabled": false` under `"clojure-bracket-guard"` in `~/.gemini/config/hooks.json` (or remove the entry from `hooks.json` / `~/.claude/settings.json`).
 
 ## Common LLM Bracket Mistakes
 

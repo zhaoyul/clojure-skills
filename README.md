@@ -95,7 +95,10 @@ It is useful for backend, frontend, shared-contract, and mobile work, as well as
 - **`safe-write.clj` 原子写入**：通过 stdin heredoc 或 `--content-file` 读取内容，`rewrite-clj` 校验通过后才在目标目录创建临时文件并原子替换，失败时不破坏原文件也不创建新文件
 - **`--edits-file -` 零转义 `SEARCH/REPLACE` 块**：配合单引号 heredoc `<<'SAFE_EDIT_EOF'` 同时避开 shell 与 EDN 双层转义（也自动识别 EDN 向量）
 - **歧义分隔符检测**：`--edit` 保留默认分隔符 `>`，若同一 spec 中出现多次分隔符则直接报错并提示修复，避免误报括号错误或静默切错
-- **防呆校验**：拒绝未知 CLI 参数及互斥冲突的编辑来源
+- **防呆校验**：拒绝未知 CLI 参数、未知 `--op` 及互斥冲突的编辑来源；支持 `--allow-noop` 跳过已生效修改
+- **可操作匹配提示**：找不到原文时输出最近似行号与首处差异（或已生效提示），重复匹配列出全部行号，模糊匹配在 stderr 提示
+- **AST 操作保留括号与注释**：`--op remove/insert` 改用 `rewrite-clj` zipper，不再破坏 `[]`/`{}`/`#{}` 与注释
+- **PreToolUse 强制拦截 hook**：`hooks/pretooluse-guard.bb` 可同时用于 Antigravity 与 Claude Code，拦截对仓库内 Clojure 文件的内置写/改工具
 - 支持 fuzzy matching（智能引号、Unicode 破折号、特殊空格）、CRLF/BOM 透明处理及可选 `clojure-lsp` 格式化
 
 核心理念：把错误消灭在写入之前，而不是写入后修复。
@@ -105,7 +108,10 @@ A safe replacement for built-in edit/write tools on Clojure-family files. Valida
 - **Atomic `safe-write.clj`**: reads from stdin heredoc or `--content-file`, validates via `rewrite-clj`, and atomically renames into place only when valid
 - **Zero-escaping `--edits-file -` with `SEARCH/REPLACE` blocks**: avoids both shell and EDN escaping when paired with a single-quoted heredoc (`<<'SAFE_EDIT_EOF'`); auto-detects EDN vectors too
 - **Ambiguous separator detection**: `--edit` keeps `>` as default, but rejects specs containing more than one occurrence of `--sep` with a clear error before touching the file
-- **Unknown-argument & conflicting-source rejection**
+- **Unknown-argument, unknown-`--op` & conflicting-source rejection**, plus `--allow-noop` for already-applied edits
+- **Actionable match diagnostics**: closest-match line/diff and already-applied hints on miss, line numbers on duplicates, and stderr `NOTE` when fuzzy matching triggers
+- **Delimiter-preserving AST ops**: `--op remove/insert` use `rewrite-clj` zippers to preserve `[]`/`{}`/`#{}` and comments
+- **Enforcement hook (`hooks/pretooluse-guard.bb`)**: `PreToolUse` guard for both Antigravity and Claude Code blocking direct built-in edit/write calls on Clojure files outside staging paths
 - Fuzzy matching (smart quotes, Unicode dashes, special spaces), CRLF/BOM transparent handling, optional `clojure-lsp` formatting
 - All edits matched against original file (pi-style semantics)
 
@@ -168,12 +174,14 @@ clj-paren-repair/
 
 clojure-bracket-guard/
   SKILL.md
+  hooks/
+    pretooluse-guard.bb  # PreToolUse 强制拦截（Antigravity / Claude Code）
   scripts/
-    validate.clj      # 括号验证
-    safe-edit.clj     # 安全编辑（替代内置 edit）
-    safe-write.clj    # 原子写入（替代内置 write）
+    validate.clj         # 括号验证
+    safe-edit.clj        # 安全编辑（替代内置 edit）
+    safe-write.clj       # 原子写入（替代内置 write）
   tests/
-    run_tests.bb      # 回归与差分测试套件
+    run_tests.bb         # 回归与差分测试套件
 ```
 
 ## 说明 / Notes

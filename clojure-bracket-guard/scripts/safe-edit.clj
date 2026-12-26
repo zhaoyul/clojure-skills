@@ -39,6 +39,7 @@
 ;;   --sep <str>            Separator for --edit (default: ">")
 ;;   --format               Format file with clojure-lsp after editing
 ;;   --replace-all          Replace all occurrences (skips uniqueness check)
+;;   --allow-noop           Skip edits whose :new is already present (exit 0 if unchanged)
 ;;   --mapping-file <path>  File of "old||new" lines for bulk replacements
 ;;   --unwrap-symbol <sym>  Unwrap form by its first child symbol
 ;;   --target <row:col>     Parse file via rewrite-clj, find form at "row:col" position,
@@ -212,24 +213,43 @@
            :base-content content
            :new-content (z/root-string replaced)})))))
 
+(defn- parse-single-form
+  "Parse text expecting exactly one non-whitespace/non-comment Clojure form."
+  [text]
+  (let [forms (->> (p/parse-string-all text)
+                   n/children
+                   (remove #(or (n/whitespace? %) (n/comment? %))))]
+    (when (not= 1 (count forms))
+      (throw (ex-info "--new must contain exactly one form" {})))
+    (first forms)))
+
+(defn- nth-child-zloc
+  "Navigate to the idx-th (0-based) child zloc of target-zloc, or nil if out of range."
+  [target-zloc idx]
+  (when (and (some? idx) (>= idx 0))
+    (loop [c (z/down target-zloc) i 0]
+      (cond
+        (nil? c) nil
+        (= i idx) c
+        :else (recur (z/right c) (inc i))))))
+
 (defn remove-child
-  "Remove child at index from the target form."
+  "Remove child at index from the target form, preserving delimiters, whitespace, and comments."
   [content target-id idx]
   (let [[row col] (map parse-long (str/split target-id #":"))
         zloc (z/of-string content {:track-position? true})
-        target-zloc (find-zloc-by-position zloc [row col])
-        children (list-children target-zloc)]
+        target-zloc (find-zloc-by-position zloc [row col])]
     (when-not target-zloc
       (throw (ex-info (str "Target not found at " target-id) {})))
     (let [old-text (node-text target-zloc)
-          kept (keep-indexed (fn [i v] (when (not= i idx) v)) children)
-          new-target-str (str "(" (str/join " " (map n/string kept)) ")")
-          new-node (p/parse-string-all new-target-str)
-          replaced (z/replace target-zloc new-node)]
-      {:old_text old-text
-       :new_text (z/root-string replaced)
-       :base-content content
-       :new-content (z/root-string replaced)})))
+          child-z  (nth-child-zloc target-zloc idx)]
+      (when-not child-z
+        (throw (ex-info (str "Child index out of range: " idx) {})))
+      (let [new-content (z/root-string (z/remove child-z))]
+        {:old_text old-text
+         :new_text new-content
+         :base-content content
+         :new-content new-content}))))
 
 
 
@@ -267,26 +287,13 @@
       (throw (ex-info (str "Target not found at " target-id) {})))
     (let [old-text (node-text target-zloc)
           full-text (str/replace wrapper-text "%FORM%" old-text)
-          new-node (p/parse-string full-text)
-          replaced (z/replace target-zloc new-node)]
+          new-node (parse-single-form full-text)
+          replaced (z/replace target-zloc new-node)
+          new-content (z/root-string replaced)]
       {:old_text old-text
-       :new_text (z/root-string replaced)
+       :new_text new-content
        :base-content content
-       :new-content (z/root-string replaced)})))
-(defn unwrap-form
-  "Unwrap a wrapper form: replace (fn arg ...) with its first child after fn.
-   Useful for removing (clj->js ...) wrappers: target clj->js, unwrap keeps next child.
-   Unlike splice which goes UP to parent, unwrap stays at the same level
-   and removes the outer form, keeping the inner content."
-  [content target-id]
-  (let [[row col] (map parse-long (str/split target-id #":"))
-        zloc (z/of-string content)
-        ;; Find the form by looking for the symbol at target position
-        ;; Use rewrite-clj's tree walk
-        target-zloc (z/find-value zloc z/next (symbol (str "?")))]  ;; placeholder
-    ;; Actually, target-id won't work for position-based. Instead:
-    ;; Find by navigating the AST
-    nil))
+       :new-content new-content})))
 
 (defn unwrap-by-symbol
   "Find a form by its first child symbol and unwrap it.
@@ -312,24 +319,24 @@
                  :new-content (z/root-string replaced)}))))))))
 
 (defn insert-child
-  "Insert new-form-text as child at index in the target form."
+  "Insert new-form-text as child at index in the target form, preserving delimiters, whitespace, and comments."
   [content target-id idx new-form-text]
   (let [[row col] (map parse-long (str/split target-id #":"))
         zloc (z/of-string content {:track-position? true})
-        target-zloc (find-zloc-by-position zloc [row col])
-        children (list-children target-zloc)]
+        target-zloc (find-zloc-by-position zloc [row col])]
     (when-not target-zloc
       (throw (ex-info (str "Target not found at " target-id) {})))
     (let [old-text (node-text target-zloc)
-          new-node (p/parse-string new-form-text)
-          new-children (-> (vec children) (vec) (#(if (>= idx (count %)) (conj % new-node) (into [] (concat (subvec % 0 idx) [new-node] (subvec % idx))))))
-          new-target-str (str "(" (str/join " " (map n/string new-children)) ")")
-          parsed (p/parse-string-all new-target-str)
-          replaced (z/replace target-zloc parsed)]
+          new-node (parse-single-form new-form-text)
+          child-z  (nth-child-zloc target-zloc idx)
+          updated  (if child-z
+                     (z/insert-left child-z new-node)
+                     (z/append-child target-zloc new-node))
+          new-content (z/root-string updated)]
       {:old_text old-text
-       :new_text (z/root-string replaced)
+       :new_text new-content
        :base-content content
-       :new-content (z/root-string replaced)})))
+       :new-content new-content})))
 
 (defn strip-bom
   "Strip UTF-8 BOM if present. Returns [bom text]."
@@ -481,6 +488,101 @@
           cnt
           (recur (+ found (count fo)) (inc cnt)))))))
 
+(defn- offset->line
+  "Convert a 0-based char offset in LF-normalized text to a 1-based line number."
+  [^String s offset]
+  (let [limit (min (max 0 offset) (count s))]
+    (loop [i 0 ln 1]
+      (if (>= i limit)
+        ln
+        (recur (inc i) (if (= \newline (.charAt s i)) (inc ln) ln))))))
+
+(defn- occurrence-lines
+  "Return 1-based line numbers for each fuzzy-normalized occurrence of old-text in content."
+  [content old-text]
+  (let [fc (normalize-for-fuzzy content)
+        fo (normalize-for-fuzzy old-text)]
+    (if (empty? fo)
+      []
+      (loop [idx 0 acc []]
+        (let [found (.indexOf fc fo idx)]
+          (if (= found -1)
+            acc
+            (recur (+ found (count fo)) (conj acc (offset->line fc found)))))))))
+
+(defn- norm-cmp-line [s]
+  (-> (str/trim (or s ""))
+      (str/replace #"\s+" " ")))
+
+(defn- tokenize-line [s]
+  (->> (str/split (or s "") #"[\s()\[\]{}]+")
+       (remove str/blank?)
+       set))
+
+(defn- jaccard [a b]
+  (let [u (count (into a b))]
+    (if (zero? u)
+      0.0
+      (/ (double (count (filter b a))) (double u)))))
+
+(defn- trunc-line [s]
+  (let [t (or s "")]
+    (if (> (count t) 120) (str (subs t 0 120) "...") t)))
+
+(defn- find-anchor-line
+  "Find 0-based line index in file-lines matching anchor (exact trimmed match first, else Jaccard >= 0.5)."
+  [file-lines anchor]
+  (let [exact (first (keep-indexed (fn [idx fl]
+                                     (when (= (str/trim fl) anchor) idx))
+                                   file-lines))]
+    (if (some? exact)
+      exact
+      (let [atoks (tokenize-line anchor)]
+        (when (seq atoks)
+          (let [best (reduce (fn [acc [idx fl]]
+                               (let [score (jaccard atoks (tokenize-line fl))]
+                                 (if (and (>= score 0.5) (> score (:score acc)))
+                                   {:idx idx :score score}
+                                   acc)))
+                             {:idx nil :score 0.0}
+                             (map-indexed vector file-lines))]
+            (:idx best)))))))
+
+(defn- closest-match-hint
+  "Produce an actionable hint pointing to the closest matching region in content."
+  [content old-text]
+  (let [old-lines  (str/split old-text #"\n" -1)
+        file-lines (str/split content #"\n" -1)
+        anchor-idx (first (keep-indexed (fn [i l] (when-not (str/blank? l) i)) old-lines))]
+    (when (some? anchor-idx)
+      (let [anchor (str/trim (nth old-lines anchor-idx))
+            hit    (find-anchor-line file-lines anchor)]
+        (when (some? hit)
+          (let [start-idx (max 0 (- hit anchor-idx))
+                diff-idx  (first (keep-indexed
+                                  (fn [k ol]
+                                    (let [fi (+ start-idx k)
+                                          fl (when (< fi (count file-lines)) (nth file-lines fi))]
+                                      (when (or (nil? fl)
+                                                (not= (norm-cmp-line ol) (norm-cmp-line fl)))
+                                        {:k k :fi fi :expected ol :actual (or fl "<EOF>")})))
+                                  old-lines))]
+            (if diff-idx
+              (str "\n  closest match starts at line " (inc start-idx)
+                   "; first difference at line " (inc (:fi diff-idx)) ":\n"
+                   "    expected: " (trunc-line (:expected diff-idx)) "\n"
+                   "    actual:   " (trunc-line (:actual diff-idx)))
+              (str "\n  closest match at line " (inc start-idx)
+                   " differs only in whitespace/line endings"))))))))
+
+(defn- already-applied-line
+  "If new-text is non-empty and occurs exactly once (fuzzy-aware) in content, return its 1-based line number."
+  [content new-text]
+  (when-not (empty? new-text)
+    (let [lines (occurrence-lines content new-text)]
+      (when (= 1 (count lines))
+        (first lines)))))
+
 (defn apply-edits-pi-style
   "Apply edits matching pi's semantics:
    - All edits matched against the SAME original content
@@ -488,8 +590,8 @@
    - Edits must not overlap
    - Applied in reverse order by match position (stable offsets)
    - Fuzzy matching maps positions back to original content
-   Returns {:base-content :new-content}."
-  [content edits & {:keys [replace-all]}]
+   Returns {:base-content :new-content} or {:base-content :new-content :noop true}."
+  [content edits & {:keys [replace-all allow-noop]}]
   (when (empty? edits)
     (throw (ex-info "No edits provided" {})))
 
@@ -498,14 +600,8 @@
     (when (empty? (:old edit))
       (throw (ex-info (str "edits[" i "].oldText must not be empty") {}))))
 
-  ;; Find all matches
-  (let [initial-matches (mapv #(fuzzy-find content (:old %)) edits)
-        any-fuzzy       (some :used-fuzzy initial-matches)
-        ;; fuzzy-find maps positions back to original content, so
-        ;; always use original content as base for replacements
-        base-content    content
-
-        ;; Re-find in base content, check uniqueness
+  ;; Find all matches against original content
+  (let [base-content content
         matched-edits
         (loop [i 0 result []]
           (if (= i (count edits))
@@ -513,47 +609,73 @@
             (let [edit  (edits i)
                   match (fuzzy-find base-content (:old edit))]
               (if-not (:found match)
-                (throw (ex-info (str "Could not find the exact text in file. "
-                                     "oldText must match exactly including all whitespace and newlines.\n"
-                                     "  edits[" i "]: " (pr-str (subs (:old edit) 0 (min 80 (count (:old edit))))))
-                                {:edit-index i}))
+                (let [applied-ln (already-applied-line base-content (:new edit))]
+                  (if (and allow-noop applied-ln)
+                    (do
+                      (binding [*out* *err*]
+                        (println (str "NOTE: edits[" i "] already applied, skipped")))
+                      (recur (inc i) result))
+                    (let [hint-applied (when applied-ln
+                                         (str "\n  hint: edits[" i "] appears to be already applied "
+                                              "(new text found at line " applied-ln "). "
+                                              "Use --allow-noop to treat as success."))
+                          hint-closest (when-not applied-ln
+                                         (closest-match-hint base-content (:old edit)))]
+                      (throw (ex-info (str "Could not find the exact text in file. "
+                                           "oldText must match exactly including all whitespace and newlines.\n"
+                                           "  edits[" i "]: " (pr-str (subs (:old edit) 0 (min 80 (count (:old edit)))))
+                                           hint-applied
+                                           hint-closest)
+                                      {:edit-index i})))))
                 (let [occurrences (count-occurrences base-content (:old edit))]
                   (when (and (> occurrences 1) (not replace-all))
-                    (throw (ex-info (str "Found " occurrences " occurrences of edits[" i "] in file. "
-                                         "Each oldText must be unique (or use --replace-all).")
-                                    {:edit-index i :occurrences occurrences})))
+                    (let [lines (occurrence-lines base-content (:old edit))]
+                      (throw (ex-info (str "Found " occurrences " occurrences of edits[" i "] in file. "
+                                           "Each oldText must be unique (or use --replace-all).\n"
+                                           "  occurrences at lines: " (str/join ", " lines))
+                                      {:edit-index i :occurrences occurrences :lines lines}))))
+                  (when (:used-fuzzy match)
+                    (binding [*out* *err*]
+                      (println (str "NOTE: fuzzy match used for edits[" i "] at line "
+                                    (offset->line base-content (:index match))))))
                   (recur (inc i)
                          (conj result {:edit-index    i
                                        :match-index   (:index match)
                                        :match-length  (:match-length match)
-                                       :new-text      (:new edit)})))))))
+                                       :new-text      (:new edit)})))))))]
 
-        ;; Sort by match position
-        sorted (vec (sort-by :match-index matched-edits))]
+    (if (empty? matched-edits)
+      {:base-content base-content
+       :new-content  base-content
+       :noop         true}
+      (let [sorted (vec (sort-by :match-index matched-edits))]
+        ;; Check for overlaps
+        (doseq [i (range 1 (count sorted))]
+          (let [prev (sorted (dec i))
+                curr (sorted i)]
+            (when (> (+ (:match-index prev) (:match-length prev)) (:match-index curr))
+              (throw (ex-info (str "edits[" (:edit-index prev) "] and edits[" (:edit-index curr)
+                                   "] overlap. Merge them into one edit or target disjoint regions.")
+                              {})))))
 
-    ;; Check for overlaps
-    (doseq [i (range 1 (count sorted))]
-      (let [prev (sorted (dec i))
-            curr (sorted i)]
-        (when (> (+ (:match-index prev) (:match-length prev)) (:match-index curr))
-          (throw (ex-info (str "edits[" (:edit-index prev) "] and edits[" (:edit-index curr)
-                               "] overlap. Merge them into one edit or target disjoint regions.")
-                          {})))))
+        ;; Apply in reverse order (stable offsets)
+        (let [new-content
+              (reduce
+               (fn [text edit]
+                 (str (subs text 0 (:match-index edit))
+                      (:new-text edit)
+                      (subs text (+ (:match-index edit) (:match-length edit)))))
+               base-content
+               (reverse sorted))]
 
-    ;; Apply in reverse order (stable offsets)
-    (let [new-content
-          (reduce
-           (fn [text edit]
-             (str (subs text 0 (:match-index edit))
-                  (:new-text edit)
-                  (subs text (+ (:match-index edit) (:match-length edit)))))
-           base-content
-           (reverse sorted))]
-
-      (if (= base-content new-content)
-        (throw (ex-info "No changes made. The replacement produced identical content." {}))
-        {:base-content base-content
-         :new-content  new-content}))))
+          (if (= base-content new-content)
+            (if allow-noop
+              {:base-content base-content
+               :new-content  base-content
+               :noop         true}
+              (throw (ex-info "No changes made. The replacement produced identical content." {})))
+            {:base-content base-content
+             :new-content  new-content}))))))
 
 (defn replace-all
   "Replace ALL occurrences of each old->new mapping.
@@ -733,6 +855,7 @@
           (= k "--idx")           (recur (rest rst) (assoc opts :idx (first rst)) edits unknown)
           (= k "--wrap")          (recur (rest rst) (assoc opts :wrap (first rst)) edits unknown)
           (= k "--replace-all")   (recur rst (assoc opts :replace-all true) edits unknown)
+          (= k "--allow-noop")    (recur rst (assoc opts :allow-noop true) edits unknown)
           (= k "--mapping-file")  (recur (rest rst) (assoc opts :mapping-file (first rst)) edits unknown)
           (= k "--unwrap-symbol") (recur (rest rst) (assoc opts :unwrap-symbol (first rst)) edits unknown)
           :else                   (recur rst opts edits (conj unknown k)))))))
@@ -761,6 +884,12 @@
       (println "ERROR: --file is required") (System/exit 1))
     (when-not (fs/exists? (:file opts))
       (println (str "ERROR: File not found: " (:file opts))) (System/exit 1))
+
+    ;; Validate --op value when provided
+    (when (and (some? (:op opts))
+               (not (#{:swap :remove :insert :splice :wrap :replace} (:op opts))))
+      (println (str "ERROR: unknown --op: " (name (:op opts))))
+      (System/exit 1))
 
     ;; Reject conflicting edit sources (skip when using --target, which uses --new)
     (when-not (:target opts)
@@ -891,9 +1020,13 @@
                         (unwrap-by-symbol normalized (:unwrap-symbol opts))
 
                         :else
-                        (apply-edits-pi-style normalized edits))
+                        (apply-edits-pi-style normalized edits :allow-noop (:allow-noop opts)))
                 new-content (:new-content result)
                 final-content (str bom (restore-line-endings new-content line-ending))]
+
+          (when (:noop result)
+            (println (str "OK: " file " unchanged (edits already applied)"))
+            (System/exit 0))
 
           ;; Validate with rewrite-clj
           (let [vr (validate-code final-content)]
